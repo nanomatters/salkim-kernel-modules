@@ -3,9 +3,9 @@
 
 _module=ntsync-iocp
 pkgname="$_module-dkms"
-pkgver=r2.g4e144a19d9f9
+pkgver=r6.gb01dc380d5e4
 pkgrel=1
-pkgdesc='Wineland ntsync kernel module with I/O completion port support'
+pkgdesc='Salkim ntsync kernel module with IOCP support'
 arch=(any)
 url='https://github.com/nanomatters/ntsync-iocp'
 license=(GPL-2.0-only
@@ -13,6 +13,7 @@ license=(GPL-2.0-only
 depends=(dkms)
 makedepends=(git)
 provides=(NTSYNC-MODULE)
+conflicts=(salkim-kernel-modules-dkms)
 _source_dir="$startdir/../.."
 source=()
 sha256sums=()
@@ -37,6 +38,7 @@ package() {
     'BUILT_MODULE_NAME[0]="ntsync"' \
     'BUILT_MODULE_LOCATION[0]="."' \
     'DEST_MODULE_LOCATION[0]="/updates/dkms"' \
+    "MAKE[0]=\"'make' KDIR=/lib/modules/\${kernelver}/build module\"" \
     'AUTOINSTALL="yes"' \
     > "$dkms_source/dkms.conf"
 
