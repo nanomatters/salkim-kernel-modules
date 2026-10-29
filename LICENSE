@@ -1,0 +1,15 @@
+Salkim ntsync
+
+Project-authored build files, packaging and tests are licensed under
+GPL-2.0-only unless a file states otherwise.
+
+Imported Linux source retains its original per-file license and copyright
+notices. This includes GPL-2.0-only and GPL-2.0-or-later source. The Linux
+syscall exception applies where explicitly stated in UAPI headers.
+No upstream file is relicensed by this project.
+
+Dated change notices identify the modified source files.
+The full license texts are in the following files.
+
+  LICENSES/preferred/GPL-2.0
+  LICENSES/exceptions/Linux-syscall-note

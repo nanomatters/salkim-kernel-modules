@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 # Maintainer: Erhan Bilgili
 
 _module=ntsync-iocp
@@ -39,6 +40,12 @@ package() {
     'AUTOINSTALL="yes"' \
     > "$dkms_source/dkms.conf"
 
+  install -Dm644 "$_source_dir/LICENSES/preferred/GPL-2.0" \
+    "$pkgdir/usr/share/licenses/$pkgname/GPL-2.0"
+  install -Dm644 "$_source_dir/LICENSES/exceptions/Linux-syscall-note" \
+    "$pkgdir/usr/share/licenses/$pkgname/Linux-syscall-note"
+  install -Dm644 "$_source_dir/LICENSE" \
+    "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 "$_source_dir/README.md" \
     "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 "$_source_dir/Documentation/ntsync.rst" \
