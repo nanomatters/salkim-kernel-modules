@@ -107,6 +107,12 @@ extern "C" {
  */
 #define AMDGPU_GEM_VA_BATCH_CLEAR		(1U << 3)
 
+/* Insert mappings only into empty ranges. Existing mappings and overlapping
+ * operations reject the entire batch. Cannot be combined with CLEAR or
+ * NO_CS_WAIT.
+ */
+#define AMDGPU_GEM_VA_BATCH_MAP		(1U << 4)
+
 struct drm_amdgpu_info_gem_va_batch {
 	__u64 cookie;
 	__u32 max_ops;
@@ -115,7 +121,7 @@ struct drm_amdgpu_info_gem_va_batch {
 	__u64 features;
 };
 
-/* Operations run in array order: CLEAR when requested, otherwise REPLACE.
+/* Operations run in array order: MAP or CLEAR when requested, else REPLACE.
  * REPLACE with PRT and handle 0 unbinds a range.
  * DELAY_UPDATE is not accepted; the kernel manages pending updates.
  */

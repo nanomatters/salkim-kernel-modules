@@ -691,7 +691,8 @@ int amdgpu_info_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 			return -EOPNOTSUPP;
 		caps.features = AMDGPU_GEM_VA_BATCH_WAIT_COMPLETE |
 				AMDGPU_GEM_VA_BATCH_VM_TIMELINE |
-				AMDGPU_GEM_VA_BATCH_CLEAR;
+				AMDGPU_GEM_VA_BATCH_CLEAR |
+				AMDGPU_GEM_VA_BATCH_MAP;
 		return copy_to_user(out, &caps, min_t(u32, size, sizeof(caps))) ?
 			-EFAULT : 0;
 	}
