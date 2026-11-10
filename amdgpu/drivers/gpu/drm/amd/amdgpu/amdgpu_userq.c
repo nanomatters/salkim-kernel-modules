@@ -36,6 +36,7 @@
 #include "amdgpu_hmm.h"
 #include "amdgpu_userq_fence.h"
 #include "amdgpu_trace.h"
+#include "mes_userqueue.h"
 
 u32 amdgpu_userq_get_supported_ip_mask(struct amdgpu_device *adev)
 {
@@ -48,6 +49,27 @@ u32 amdgpu_userq_get_supported_ip_mask(struct amdgpu_device *adev)
 	}
 
 	return userq_ip_mask;
+}
+
+bool amdgpu_userq_supports_relative_priority(struct amdgpu_device *adev,
+					     u32 ip_type)
+{
+	if (ip_type != AMDGPU_HW_IP_GFX && ip_type != AMDGPU_HW_IP_COMPUTE)
+		return false;
+
+	return adev->userq_funcs[ip_type] == &userq_mes_funcs;
+}
+
+static int amdgpu_userq_relative_priority(u32 flags)
+{
+	int priority;
+
+	if (!(flags & AMDGPU_USERQ_CREATE_FLAGS_RELATIVE_PRIORITY))
+		return AMDGPU_MES_PRIORITY_LEVEL_NORMAL;
+
+	priority = (flags & AMDGPU_USERQ_CREATE_FLAGS_RELATIVE_PRIORITY_MASK) >>
+		   AMDGPU_USERQ_CREATE_FLAGS_RELATIVE_PRIORITY_SHIFT;
+	return priority >= 8 ? priority - 16 : priority;
 }
 
 static bool amdgpu_userq_is_reset_type_supported(struct amdgpu_device *adev,
@@ -815,6 +837,9 @@ amdgpu_userq_create(struct drm_file *filp, union drm_amdgpu_userq *args)
 	queue->queue_type = args->in.ip_type;
 	queue->vm = &fpriv->vm;
 	queue->priority = priority;
+	queue->relative_priority = amdgpu_userq_relative_priority(args->in.flags);
+	queue->relative_priority_set =
+		args->in.flags & AMDGPU_USERQ_CREATE_FLAGS_RELATIVE_PRIORITY;
 	queue->xcp_id = (fpriv->xcp_id != AMDGPU_XCP_NO_PARTITION) ?
 				fpriv->xcp_id : 0;
 	queue->userq_mgr = uq_mgr;
@@ -942,8 +967,18 @@ static int amdgpu_userq_input_args_validate(struct drm_device *dev,
 	switch (args->in.op) {
 	case AMDGPU_USERQ_OP_CREATE:
 		if (args->in.flags & ~(AMDGPU_USERQ_CREATE_FLAGS_QUEUE_PRIORITY_MASK |
-				       AMDGPU_USERQ_CREATE_FLAGS_QUEUE_SECURE))
+				       AMDGPU_USERQ_CREATE_FLAGS_QUEUE_SECURE |
+				       AMDGPU_USERQ_CREATE_FLAGS_RELATIVE_PRIORITY |
+				       AMDGPU_USERQ_CREATE_FLAGS_RELATIVE_PRIORITY_MASK))
 			return -EINVAL;
+		if (!(args->in.flags & AMDGPU_USERQ_CREATE_FLAGS_RELATIVE_PRIORITY) &&
+		    (args->in.flags & AMDGPU_USERQ_CREATE_FLAGS_RELATIVE_PRIORITY_MASK))
+			return -EINVAL;
+		if (amdgpu_userq_relative_priority(args->in.flags) == -8)
+			return -EINVAL;
+		if ((args->in.flags & AMDGPU_USERQ_CREATE_FLAGS_RELATIVE_PRIORITY) &&
+		    !amdgpu_userq_supports_relative_priority(adev, args->in.ip_type))
+			return -EOPNOTSUPP;
 		/* Usermode queues are only supported for GFX IP as of now */
 		if (args->in.ip_type != AMDGPU_HW_IP_GFX &&
 		    args->in.ip_type != AMDGPU_HW_IP_DMA &&

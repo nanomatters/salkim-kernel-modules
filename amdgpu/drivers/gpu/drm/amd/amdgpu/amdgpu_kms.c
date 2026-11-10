@@ -630,6 +630,8 @@ static int amdgpu_hw_ip_info(struct amdgpu_device *adev,
 		result->ip_discovery_version = 0;
 	}
 	result->capabilities_flags = 0;
+	if (amdgpu_userq_supports_relative_priority(adev, info->query_hw_ip.type))
+		result->capabilities_flags |= AMDGPU_HW_IP_CAP_USERQ_RELATIVE_PRIORITY;
 	result->available_rings = (1 << num_rings) - 1;
 	result->userq_num_slots = num_slots;
 	result->ib_start_alignment = ib_start_alignment;

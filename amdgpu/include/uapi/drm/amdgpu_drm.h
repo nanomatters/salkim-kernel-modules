@@ -429,6 +429,17 @@ union drm_amdgpu_ctx {
 #define AMDGPU_USERQ_CREATE_FLAGS_QUEUE_PRIORITY_HIGH 3 /* admin only */
 /* for queues that need access to protected content */
 #define AMDGPU_USERQ_CREATE_FLAGS_QUEUE_SECURE  (1 << 2)
+/*
+ * Independent in-process priority within the selected global priority band.
+ * Bits 4..7 contain a signed two's-complement value from -7 to 7. Larger
+ * values request higher priority. The -8 encoding is reserved.
+ * Without RELATIVE_PRIORITY, the value bits must be zero and legacy
+ * scheduling is preserved. Query AMDGPU_HW_IP_CAP_USERQ_RELATIVE_PRIORITY
+ * before using these flags.
+ */
+#define AMDGPU_USERQ_CREATE_FLAGS_RELATIVE_PRIORITY (1 << 3)
+#define AMDGPU_USERQ_CREATE_FLAGS_RELATIVE_PRIORITY_SHIFT 4
+#define AMDGPU_USERQ_CREATE_FLAGS_RELATIVE_PRIORITY_MASK (0xf << 4)
 
 /*
  * This structure is a container to pass input configuration
@@ -1635,6 +1646,9 @@ struct drm_amdgpu_info_device {
 	/* Userq IP mask (1 << AMDGPU_HW_IP_*) */
 	__u32 userq_ip_mask;
 };
+
+/* UserQ creation accepts an independent signed in-process priority. */
+#define AMDGPU_HW_IP_CAP_USERQ_RELATIVE_PRIORITY (1ULL << 0)
 
 struct drm_amdgpu_info_hw_ip {
 	/** Version of h/w IP */

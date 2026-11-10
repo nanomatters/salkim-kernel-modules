@@ -84,6 +84,8 @@ struct amdgpu_usermode_queue {
 	struct dma_fence	*last_fence;
 	u32			xcp_id;
 	int			priority;
+	int			relative_priority;
+	bool			relative_priority_set;
 	struct dentry		*debugfs_queue;
 
 	/**
@@ -182,6 +184,8 @@ void amdgpu_userq_ensure_ev_fence(struct amdgpu_userq_mgr *userq_mgr,
 				  struct amdgpu_eviction_fence_mgr *evf_mgr);
 
 u32 amdgpu_userq_get_supported_ip_mask(struct amdgpu_device *adev);
+bool amdgpu_userq_supports_relative_priority(struct amdgpu_device *adev,
+					     u32 ip_type);
 bool amdgpu_userq_enabled(struct drm_device *dev);
 
 int amdgpu_userq_suspend(struct amdgpu_device *adev);
