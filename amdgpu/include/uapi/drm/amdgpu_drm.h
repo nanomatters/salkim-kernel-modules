@@ -102,6 +102,11 @@ extern "C" {
  */
 #define AMDGPU_GEM_VA_BATCH_VM_TIMELINE	(1U << 1)
 
+/* Remove every mapping in each range. Each operation's handle, flags and
+ * offset_in_bo must be zero. Cannot be combined with NO_CS_WAIT.
+ */
+#define AMDGPU_GEM_VA_BATCH_CLEAR		(1U << 3)
+
 struct drm_amdgpu_info_gem_va_batch {
 	__u64 cookie;
 	__u32 max_ops;
@@ -110,7 +115,8 @@ struct drm_amdgpu_info_gem_va_batch {
 	__u64 features;
 };
 
-/* REPLACE operations, in array order. PRT with handle 0 unbinds a range.
+/* Operations run in array order: CLEAR when requested, otherwise REPLACE.
+ * REPLACE with PRT and handle 0 unbinds a range.
  * DELAY_UPDATE is not accepted; the kernel manages pending updates.
  */
 struct drm_amdgpu_gem_va_batch_op {

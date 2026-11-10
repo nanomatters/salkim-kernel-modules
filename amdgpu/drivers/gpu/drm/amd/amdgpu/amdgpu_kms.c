@@ -690,7 +690,8 @@ int amdgpu_info_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 		if (!amdgpu_gem_va_batch_supported(adev, &fpriv->vm, timeline))
 			return -EOPNOTSUPP;
 		caps.features = AMDGPU_GEM_VA_BATCH_WAIT_COMPLETE |
-				AMDGPU_GEM_VA_BATCH_VM_TIMELINE;
+				AMDGPU_GEM_VA_BATCH_VM_TIMELINE |
+				AMDGPU_GEM_VA_BATCH_CLEAR;
 		return copy_to_user(out, &caps, min_t(u32, size, sizeof(caps))) ?
 			-EFAULT : 0;
 	}
