@@ -90,6 +90,13 @@ struct drm_amdgpu_salkim_userq_create {
  */
 #define AMDGPU_GEM_VA_BATCH_VM_TIMELINE	(1U << 1)
 
+/* Native-queue batches may avoid implicit CS waits for their mapping updates.
+ * Requires WAIT_COMPLETE and VM_TIMELINE. Userspace must order use of the
+ * replaced ranges after the output point. Other GEM_VA updates stay implicit.
+ * Not available after the VM creates a user queue or becomes a KFD VM.
+ */
+#define AMDGPU_GEM_VA_BATCH_NO_CS_WAIT	(1U << 2)
+
 /* Remove every mapping in each range. Each operation's handle, flags and
  * offset_in_bo must be zero. Cannot be combined with NO_CS_WAIT.
  */
