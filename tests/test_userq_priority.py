@@ -26,7 +26,7 @@ ROOT = AMD.parents[4]
 
 
 def function(source, name):
-    match = re.search(r'^(?:static )?(?:int|bool)\s+' + name + r'\(.*?^\}', source, re.M | re.S)
+    match = re.search(r'^(?:static )?(?:int|bool|void)\s+' + name + r'\(.*?^\}', source, re.M | re.S)
     if not match:
         raise AssertionError(name)
     return match.group()
@@ -55,8 +55,8 @@ def run(program):
 class UserqPriorityTests(unittest.TestCase):
     def test_flags_and_permissions(self):
         source = (AMD / 'amdgpu_userq.c').read_text()
-        names = ('amdgpu_userq_supports_relative_priority', 'amdgpu_userq_relative_priority',
-                 'amdgpu_userq_priority_permit', 'amdgpu_userq_input_args_validate')
+        names = ('amdgpu_userq_supports_relative_priority', 'amdgpu_userq_priority_permit',
+                 'amdgpu_userq_input_args_validate', 'amdgpu_userq_create_relative')
         actual = '\n'.join(function(source, name) for name in names)
         enum = declaration((AMD / 'amdgpu_mes.h').read_text(), 'enum', 'amdgpu_mes_priority_level')
         run(COMMON + enum + VALIDATION.replace('ACTUAL_SOURCE', actual))
@@ -77,19 +77,25 @@ class UserqPriorityTests(unittest.TestCase):
                 run(COMMON + '#define MES_VERSION ' + version.split('_')[0] + '\n' + declarations +
                     PACKETS.replace('ACTUAL_SOURCE', actual))
 
+    def test_failed_copy_keeps_reused_queue_id(self):
+        source = (AMD / 'amdgpu_userq.c').read_text()
+        actual = function(source, 'amdgpu_userq_create_rollback')
+        run(COMMON + ROLLBACK.replace('ACTUAL_SOURCE', actual))
+
     def test_stored_priority_survives_restore(self):
         source = (AMD / 'amdgpu_userq.c').read_text()
-        self.assertIn('queue->relative_priority = amdgpu_userq_relative_priority(args->in.flags);', source)
-        self.assertRegex(source, r'queue->relative_priority_set =\s*args->in.flags & '
-                         r'AMDGPU_USERQ_CREATE_FLAGS_RELATIVE_PRIORITY;')
+        self.assertRegex(source, r'queue->relative_priority = relative_priority \? \*relative_priority :\s*'
+                         r'AMDGPU_MES_PRIORITY_LEVEL_NORMAL;')
+        self.assertIn('queue->relative_priority_set = relative_priority;', source)
+        self.assertIn('amdgpu_userq_create(filp, args, NULL, NULL)', source)
         map_source = (AMD / 'mes_userqueue.c').read_text()
         self.assertIn('queue_input.inprocess_gang_priority = queue->relative_priority;', map_source)
         self.assertIn('queue_input.raw_inprocess_priority = queue->relative_priority_set;', map_source)
         self.assertRegex(map_source, r'\.map\s*=\s*mes_userq_map')
         self.assertIn('userq_funcs->map(queue)', source)
-        kms = (AMD / 'amdgpu_kms.c').read_text()
-        self.assertRegex(kms, r'if \(amdgpu_userq_supports_relative_priority\(adev, info->query_hw_ip.type\)\)\s*'
-                         r'result->capabilities_flags \|= AMDGPU_HW_IP_CAP_USERQ_RELATIVE_PRIORITY;')
+        caps = (AMD / 'amdgpu_salkim.c').read_text()
+        self.assertRegex(caps, r'if \(amdgpu_userq_supports_relative_priority\(adev, ip\)\)\s*'
+                         r'caps->relative_priority_ip_mask \|= BIT\(ip\);')
         kfd = (AMD.parent / 'amdkfd/kfd_device_queue_manager.c').read_text()
         self.assertIn('memset(&queue_input, 0x0, sizeof(struct mes_add_queue_input));', kfd)
 
@@ -115,23 +121,41 @@ static const struct amdgpu_userq_funcs userq_mes_funcs = {1}, other_funcs = {2};
 struct amdgpu_device { const struct amdgpu_userq_funcs *userq_funcs[AMDGPU_HW_IP_NUM]; };
 struct drm_device { struct amdgpu_device *adev; };
 struct drm_file { bool master; };
-static bool privileged;
+struct amdgpu_usermode_queue { int unused; };
+static struct amdgpu_usermode_queue queue;
+static bool privileged, enabled = true;
+static unsigned creates;
+static int last_relative;
 #define drm_to_adev(dev) ((dev)->adev)
 #define CAP_SYS_NICE 1
 #define capable(cap) (privileged)
 #define drm_is_current_master(filp) ((filp)->master)
 #define drm_file_err(...) ((void)0)
-#define amdgpu_is_tmz(adev) false
+#define amdgpu_is_tmz(adev) ((void)(adev), false)
 #define AMDGPU_BO_INVALID_OFFSET UINT64_MAX
 #define AMDGPU_GPU_PAGE_SIZE 4096
 #define IS_ALIGNED(value, alignment) (!((value) & ((alignment) - 1)))
 static bool is_power_of_2(uint64_t v) { return v && !(v & (v - 1)); }
+static bool amdgpu_userq_enabled(struct drm_device *dev) { return enabled; }
+static int amdgpu_userq_create(struct drm_file *filp, union drm_amdgpu_userq *args,
+                              const int *relative, struct amdgpu_usermode_queue **created);
 ACTUAL_SOURCE
+static int amdgpu_userq_create(struct drm_file *filp, union drm_amdgpu_userq *args,
+                              const int *relative, struct amdgpu_usermode_queue **created)
+{
+    assert(relative && created);
+    ++creates;
+    last_relative = *relative;
+    int r = amdgpu_userq_priority_permit(filp, args->in.flags & AMDGPU_USERQ_CREATE_FLAGS_QUEUE_PRIORITY_MASK);
+    if (!r) *created = &queue;
+    return r;
+}
 int main(void)
 {
     struct amdgpu_device adev = {0};
     struct drm_device dev = {&adev};
     struct drm_file filp = {0};
+    struct amdgpu_usermode_queue *created = NULL;
     union drm_amdgpu_userq args = {.in = {.op = AMDGPU_USERQ_OP_CREATE,
         .ip_type = AMDGPU_HW_IP_GFX, .queue_va = 0x10000, .queue_size = 4096,
         .wptr_va = 0x20000, .rptr_va = 0x30000}};
@@ -139,11 +163,16 @@ int main(void)
     /* Unsupported IPs and another backend must not advertise or accept it. */
     for (unsigned ip = 0; ip <= AMDGPU_HW_IP_NUM + 1; ++ip) {
         args.in.ip_type = ip;
-        args.in.flags = AMDGPU_USERQ_CREATE_FLAGS_RELATIVE_PRIORITY;
+        args.in.flags = 0;
+        bool valid_ip = ip == AMDGPU_HW_IP_GFX || ip == AMDGPU_HW_IP_COMPUTE || ip == AMDGPU_HW_IP_DMA;
         assert(!amdgpu_userq_supports_relative_priority(&adev, ip));
-        assert(amdgpu_userq_input_args_validate(&dev, &args, &filp) == -EOPNOTSUPP);
+        assert(amdgpu_userq_create_relative(&dev, &args, &filp, 0, &created) ==
+               (valid_ip ? -EOPNOTSUPP : -EINVAL));
         if (ip < AMDGPU_HW_IP_NUM) adev.userq_funcs[ip] = &other_funcs;
         assert(!amdgpu_userq_supports_relative_priority(&adev, ip));
+        assert(amdgpu_userq_create_relative(&dev, &args, &filp, 0, &created) ==
+               (valid_ip ? -EOPNOTSUPP : -EINVAL));
+        assert(!creates);
         ++checks;
     }
     for (unsigned ip = 0; ip < AMDGPU_HW_IP_NUM; ++ip) adev.userq_funcs[ip] = &userq_mes_funcs;
@@ -153,34 +182,42 @@ int main(void)
     }
     for (unsigned ip = 0; ip < 2; ++ip) {
         args.in.ip_type = ip ? AMDGPU_HW_IP_COMPUTE : AMDGPU_HW_IP_GFX;
-        for (unsigned raw = 0; raw < 16; ++raw) {
-            int relative = raw >= 8 ? (int)raw - 16 : (int)raw;
+        for (int relative = -8; relative <= 8; ++relative) {
+            bool valid = relative >= -7 && relative <= 7;
             for (unsigned global = 0; global < 4; ++global) {
-                args.in.flags = AMDGPU_USERQ_CREATE_FLAGS_RELATIVE_PRIORITY |
-                    (raw << AMDGPU_USERQ_CREATE_FLAGS_RELATIVE_PRIORITY_SHIFT) | global;
-                assert(amdgpu_userq_relative_priority(args.in.flags) == relative);
-                assert(amdgpu_userq_input_args_validate(&dev, &args, &filp) ==
-                       (relative == -8 ? -EINVAL : 0));
+                args.in.flags = global;
+                assert(!amdgpu_userq_input_args_validate(&dev, &args, &filp));
+                creates = 0; created = NULL;
+                assert(amdgpu_userq_create_relative(&dev, &args, &filp, relative, &created) ==
+                       (!valid ? -EINVAL : global == 3 ? -EACCES : 0));
+                assert(creates == valid);
+                assert(created == (valid && global != 3 ? &queue : NULL));
+                if (valid) assert(last_relative == relative);
                 assert(amdgpu_userq_priority_permit(&filp, global) == (global == 3 ? -EACCES : 0));
                 privileged = true;
-                assert(!amdgpu_userq_priority_permit(&filp, global));
+                assert(amdgpu_userq_create_relative(&dev, &args, &filp, relative, &created) == (valid ? 0 : -EINVAL));
                 privileged = false;
                 filp.master = true;
-                assert(!amdgpu_userq_priority_permit(&filp, global));
+                assert(amdgpu_userq_create_relative(&dev, &args, &filp, relative, &created) == (valid ? 0 : -EINVAL));
                 filp.master = false;
-                args.in.flags &= ~AMDGPU_USERQ_CREATE_FLAGS_RELATIVE_PRIORITY;
-                assert(amdgpu_userq_relative_priority(args.in.flags) == AMDGPU_MES_PRIORITY_LEVEL_NORMAL);
-                assert(amdgpu_userq_input_args_validate(&dev, &args, &filp) == (raw ? -EINVAL : 0));
                 ++checks;
             }
         }
     }
-    for (unsigned bit = 8; bit < 32; ++bit) {
+    /* Former private flag bits are rejected on both standard and private paths. */
+    for (unsigned bit = 3; bit < 32; ++bit) {
         args.in.flags = 1u << bit;
         assert(amdgpu_userq_input_args_validate(&dev, &args, &filp) == -EINVAL);
+        assert(amdgpu_userq_create_relative(&dev, &args, &filp, 0, &created) == -EINVAL);
         ++checks;
     }
+    args.in.flags = 0;
+    enabled = false;
+    assert(amdgpu_userq_create_relative(&dev, &args, &filp, 0, &created) == -EOPNOTSUPP);
+    enabled = true;
+    args.in.flags = 1u << 31;
     args.in.op = AMDGPU_USERQ_OP_FREE;
+    assert(amdgpu_userq_create_relative(&dev, &args, &filp, 0, &created) == -EINVAL);
     assert(amdgpu_userq_input_args_validate(&dev, &args, &filp) == -EINVAL);
     args = (union drm_amdgpu_userq){.in = {.op = AMDGPU_USERQ_OP_FREE, .queue_id = 1}};
     assert(!amdgpu_userq_input_args_validate(&dev, &args, &filp));
@@ -276,6 +313,62 @@ int main(void)
         ++checks;
     }
     printf("MES %d: %u priority packet combinations passed\n", MES_VERSION, checks);
+    return 0;
+}
+'''
+
+ROLLBACK = r'''
+struct amdgpu_usermode_queue { unsigned refs, destroyed; };
+struct xarray { struct amdgpu_usermode_queue *slots[4]; bool locked; };
+struct amdgpu_fpriv { struct { struct xarray userq_xa; } userq_mgr; };
+struct drm_file { struct amdgpu_fpriv *driver_priv; };
+static void xa_lock(struct xarray *array) { assert(!array->locked); array->locked = true; }
+static void xa_unlock(struct xarray *array) { assert(array->locked); array->locked = false; }
+static struct amdgpu_usermode_queue *xa_load(struct xarray *array, u32 id)
+{
+    assert(array->locked && id < 4);
+    return array->slots[id];
+}
+static void __xa_erase(struct xarray *array, u32 id)
+{
+    assert(array->locked && id < 4);
+    array->slots[id] = NULL;
+}
+static void amdgpu_userq_put(struct amdgpu_usermode_queue *queue)
+{
+    assert(queue->refs && !queue->destroyed);
+    if (!--queue->refs) ++queue->destroyed;
+}
+ACTUAL_SOURCE
+int main(void)
+{
+    for (unsigned race = 0; race < 3; ++race) {
+        struct amdgpu_usermode_queue original = {.refs = 2}, replacement = {.refs = 1};
+        struct amdgpu_fpriv priv = {0};
+        struct drm_file filp = {.driver_priv = &priv};
+        struct xarray *array = &priv.userq_mgr.userq_xa;
+        array->slots[1] = &original;
+        /* Caller retains the pin while another thread frees or replaces the ID. */
+        if (race) {
+            array->slots[1] = race == 2 ? &replacement : NULL;
+            amdgpu_userq_put(&original);
+        }
+        /* An unrelated ID must never release the registry reference. */
+        amdgpu_userq_create_rollback(&filp, 2, &original);
+        assert(original.refs == (race ? 1u : 2u) && !original.destroyed);
+        amdgpu_userq_create_rollback(&filp, 1, &original);
+        assert(!array->locked && original.refs == 1 && !original.destroyed);
+        assert(array->slots[1] == (race == 2 ? &replacement : NULL));
+        assert(replacement.refs == 1 && !replacement.destroyed);
+        /* Rechecking cannot drop the caller's reference or the replacement. */
+        amdgpu_userq_create_rollback(&filp, 1, &original);
+        assert(original.refs == 1 && replacement.refs == 1);
+        amdgpu_userq_put(&original);
+        assert(original.destroyed == 1);
+        amdgpu_userq_put(&replacement);
+        assert(replacement.destroyed == 1);
+    }
+    puts("UserQ creation rollback: normal, concurrent FREE and ID reuse passed");
     return 0;
 }
 '''
