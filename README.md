@@ -7,6 +7,15 @@ The AMDGPU source starts from upstream Linux 7.3 and carries the driver containe
 Salkim VM fixes, sparse mapping optimisations and independent display fixes,
 including HDMI FRL enablement, link training and audio fixes.
 
+The driver-contained implementation is synchronized with `kernel-salkim`
+`salkim-7.3` at `0606b8cdf614c4cae0d57095896f81cf5ecbbfea`, including the
+Linux 7.3.4 AMDGPU fixes and the subsequent AMDGPU backports in that branch.
+It uses the same private Salkim capability interface as current bundled RADV
+for VA batching, explicit unmaps and relative UserQ priority creation.
+Update bundled RADV together with the module to use those extensions.
+UserQ scheduling defaults also match that kernel branch, including its
+1.25 ms gang quantum. See `amdgpu/SOURCE` for provenance and exclusions.
+
 HDMI VRR/ALLM and passive VRR changes that require modified DRM core are not
 included. This module does not preserve every display feature of the full
 Salkim kernel driver.
@@ -136,4 +145,10 @@ Run them against the currently loaded module with:
 
 ```sh
 make test
+```
+
+AMDGPU source regression tests do not submit GPU work and can be run with:
+
+```sh
+python3 -m unittest discover -s tests -p 'test_*.py'
 ```

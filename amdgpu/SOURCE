@@ -1,10 +1,27 @@
+Current synchronization target (2026-11-14):
+https://github.com/nanomatters/kernel-salkim
+Branch: salkim-7.3
+Revision: 0606b8cdf614c4cae0d57095896f81cf5ecbbfea
+
+All non-display AMD implementation files match that target, apart from the
+standalone trace-header include path and preserved provenance/comments.
+The private amdgpu_salkim.h UAPI is byte-identical to the target and bundled
+RADV. The standard AMDGPU header no longer carries the old local batching,
+unmap or relative-priority flag extensions. The source tree keeps its
+external-module Kbuild and Linux 7.3.x build restriction.
+
+The original import history below is retained. Later ports are also recorded
+in the Git history. DRM core, scheduler, TTM and DMA-BUF implementations are
+not copied; the HDMI VRR/ALLM/passive-VRR/common-EDID-parser exclusions still
+apply. Independent display fixes and their relevant KUnit coverage are synced.
+
 Baseline: upstream Linux v7.3, drivers/gpu/drm/amd.
 Source: https://github.com/torvalds/linux/tree/v7.3/drivers/gpu/drm/amd
 
 Driver-contained fixes and optimisations come from:
 https://github.com/nanomatters/kernel-salkim
 Branch: salkim-7.3
-Revision: 0b07b37e42fbfc27047d4ed7e64405d69dfd3005
+Initial import revision: 0b07b37e42fbfc27047d4ed7e64405d69dfd3005
 
 DRM core, scheduler, TTM and DMA-BUF changes are not imported. Display ports
 are limited to changes that work with the upstream v7.3 DRM interfaces.
@@ -310,3 +327,54 @@ b60d53a549f7c6488c1a6112891f2f45165afec4 drm/amd/display: Round VM stage groups 
 92e1712ea48b198b019c24c9d4898b01db81895c drm/amd/display: Keep FAMS response waits on disable.
 
 Salkim: Publish IH state before clearing overflow.
+
+Synchronization commits added on 2026-11-14 (kernel -> module):
+2b0762c47cce8529f794263138c5633c7fea7338 -> a7f72b6ebf7fdf11cab9662ceb0bd52adc08d2c1 drm/amdgpu: require _PR3 for BOCO
+291d1ff1745400c09ec6d025877545ed94417edc -> 12c1bb7189e53350f4fb76c724e62959a8fbc989 drm/amdgpu: reset SI ASIC on MacBookPros with VRAM at 0
+5464462de927726e844f0e6d93b35358d834f89c -> ed5fd2b6467a2e7d6d73f4daf3d4591633072a6e drm/amdgpu: reset CIK ASIC on Apple boards with VRAM at 0
+cebd4f1c3870ae18b271372661220155d4d178d2 -> 0e8fa6d80913fa64dc5bc1a7034fbe00dec5105f drm/amdgpu: reset VI ASIC on Apple boards with VRAM at 0
+b01c68b7f1ec75af84d9d62ea61cf1202cd8952e -> 76368518b787d58114d8d0da837288c90967e774 drm/amdkfd: fix NULL deref in SDMA HQD debugfs dump on GC 12.1
+fedc363a2b6796cc27efc4e2a06a719ef0e8fe4a -> 43ae309c57a77c46b748f816c305158cc2380ff3 drm/amdgpu/gmc9: add extra type-2 TLB flush for gfx942/gfx950
+1405df6895c6845757ec99ca6a5b1ebd79ff6a58 -> f226150e2e04a2309b5317f5ec8521304b3acbc2 drm/amdgpu: fix the error handling of amdgpu_vm_init_entities()
+5629419521bf1b04660aca31bc1dcc962094f4f1 -> 7a636bcf1273d1e465fe5eee0685d0c29f8a1d3b drm/amdgpu: release the IMU firmware with the other GFX microcode
+91ebefd31dca149e174cb3083aa78e624e0cf6da -> 237902d25d102d9985643c84da5355bb8d3cdb81 drm/amdkfd: Don't reuse a VRAM page that is still referenced
+cfafe9e310dcf41d16455d3680455ca9fb9435b5 -> a7f19073a39ed9f753c4b31bc463a24a18cb9399 drm/amdgpu: initialize VF2PF work before it can be cancelled
+17afbbf411ee3b8523a4a264a4865ec04d6eb50e -> bb6540c1339f8bec39ebb9d3386eeabc93158804 drm/amdkfd: fix double lock acquisition in set_perfcount
+1d4da2a04fac5f06bc55fd3ed4e936c416d3547b -> 0ea4be243e12641772d4dffbe857c254c138cc88 drm/amdkfd: skip GPUs without a VM when checkpointing the BO mappings
+57d0b098931df7dcd2a5cab3f09ffc3dc5f367a5 -> 3d927d3d0ff5f28f713b039e0fd60afd481cfb89 drm/amdkfd: check CRIU SVM priv data bounds before allocating
+20f68cbaa44dccb61965ca040ec0b09e17874916 -> 8e7b2d2fca1beafe988da88a48997e533bedcc90 drm/amdkfd: Acquire buffers in CRIU queue restore (again)
+7ff94958471cf7ea39671b0e19496df0ae5194eb -> 22f2ac1fdc02992dd16a41067f1934bca3d40c22 drm/amdkfd: Acquire cwsr buffer during CRIU resume
+2304db80a10b004bcb7179af315bacb9672144a7 -> 038daaed4a0ef9135516d0cc3e092081314175a8 drm/amdgpu: enable MGCG/FGCG/PERF_CLK for GC 11.0.2
+44d38896143bd8b520a4d6952eea4f0b29da2a49 -> b635ff31b590092a843a10d3a77593d46aca5fab drm/amdgpu: use supported SMU clock messages on SMU 15.0.0
+c08927552247858638c1d49b3ecb01d4ca7c06cc -> 696b35185075081452d7e4398c94c7afae203b95 drm/amd/pm: compute SMU v15.0.0 gpu_metrics from accumulator table
+bc1e7108882b6bcea131c0180c1e2704857b63ed -> ad021cd3980439017287f1acfef60ab71058a7c1 drm/amd/pm: time SMU metrics caches with ktime
+2b9505824e44fc606991ff061bdad334401192ee -> 36349659e437801a53da50c4ce73640a2a4ba57d drm/amdgpu: Allow multiple VCE create commands with same handle
+fef8e506680eef2c2da5c6f2ddac7611e1d731c6 -> a03eac6bfa2a0bfc02860bc91616fabec80906d5 drm/amdgpu: Fix VCE buffer size check for DPB and input surface
+7729d83d7277da6921e82ba0b7af3efd5a917505 -> 4f019f6d2a3f3ad790e83a15ff035ba7146834e7 drm/amdgpu/jpeg_v1_0: allow type4 commands
+91900c2fc06b8a5ace22299698b3b278dcd0ee88 -> 33f1e6202434ad2889ac73caa437ffe6f0d8db30 drm/amdgpu/jpeg_v2_0: set only IB_RD_VMID to 0
+ab0bfc3dc841d787216bc95a022772f9cb8c1593 -> 76c56154180ba486c0ad61bcafe58f206bc41c9b drm/amdgpu/jpeg_v4_0_3: set only IB_RD_VMID to 0
+8445bc3b528cc715ef07bffead0e305c6c84b1be -> e479d1257eca0ca196d0015b68122216a8987bbb drm/amdgpu/jpeg: allow type 4 commands
+b10f2605145450eb5a1f34f6f51c547ab9ad6753 -> 08f7baf2116d2c04d341b0b9907884825e4a8b1d drm/amdgpu: Allow VCE SEI command in IB
+1af0772cbcd47abfde0b129ea3348dde211beff9 -> 81a4346ce606e8f3e611c1c3dd3597ce33413c6b drm/amdgpu/vce1: Fix checking whether VCE1 is idle
+0bbdeffb41322955c925f3f45f248ac7ff26242e -> 6f63b5491156fae880baebcb18eff30cf0155fd2 drm/amdkfd: Remove unused code in CRAT initialization
+c87bd6c0a111ad96f08ab4bc3925fa575ed2f007 -> 27c14ed8021dcc4daedd3b3eed604291490ad4b1 drm/amdkfd: Add support for discontiguous and CPU-less NUMA topologies
+2159966df079eb98811dcdbd935e4b00fd0193b7 -> d685f06f4933f76b104e0cc1919a01c8a5a03931 drm/amdkfd: preempt the HWS runlist once in set_perfcount
+967b8dd7cea44e1d9bc4cb4f44f8d3fdac866d54 -> 49ff3f699ad5f5ad03ca6eab948aea5ab816740a drm/amdgpu: Allow cancelling a requested NPS mode
+c625b2e4ce7319fcefda6ed9bb5a4941760ce379 -> 6ae83afbed14e1e57cbef2357d0a5faceecdc5e0 drm/amdgpu: No need of multiple hung_queue_db_array
+db4b7b8f92337b2269d2529ef264848ccc5492bc -> 11404df78e2d3e30939b4efe03f12671ded26a8a drm/amd/display: Force GAMCOR for subsampled surfaces with PQ/Gamma22/HLG
+9eeb82443c5012c93260c932814d439093f4f413 -> 3d0aad3f0502a50edfaa066c6224b03076165e63 drm/amd/display: Refactor hdmi_frl_status_polling_work for Kunit testing
+609bffbb7a035471f4b2c6e5b82a441c2fe0dcfa -> a3fda464ed03551106495e3796ac1f51fbf74a28 drm/amd/display: Cover hdmi_frl_status_polling_work
+d7578b9789e555dc876b5fd51c4da67f3273fee5 -> 6876a1e7c35250f474443e6183a188e948155aa5 drm/amd/display: Skip HDMI FRL status polling while link is down
+ece59edc0c78b647c7c4037a835e17636439822d -> 73b60cff5e50b33d0dd51e2c88b922cfebe7db25 drm/amd/display: Add support for more PSP footer sizes
+5fdb593fe43471286ad3b169120c9da6b4faedc3 -> 090722de4c7e633b4874d27f5ddab44fb3b06efc drm/amd/display: Fix __udivdi3 link error in DCN6 DML2
+standalone adaptation -> d5a083aefeed6f2428a9325caf6b912a4f744f68 drm/amdgpu: Match CPU TLB fence handling.
+252129e743c0 -> ccbf139a0a274d13b3faa7202b92560b3bd86e24 drm/amdgpu: Move Salkim operations to the private gateway.
+48f5f6deaec4 -> 622138a8c16dc0edac82fbb35db000b908900a2a drm/amdgpu: Trace UserQ restore and mapping clears.
+f95c4d41ccdb -> 8978961faf5ae80eed319a1eefb86fa3e5952465 drm/amdgpu: Avoid clearing replaced PRT mappings.
+d305fb5f579f -> b879acca085f77671abe7f141eee060e45953517 drm/amdgpu: Enable TLB fences on first UserQ creation.
+e020129f13e0 -> 7679a752749a9a5776a4b7ff6c3244a212202b61 drm/amdgpu: Separate sparse bind completion from CS waits.
+0fe0f0ad91da -> d5734ac35db5596fe0a2dc2e3ae8d9d5e19bb4bb drm/amdgpu: Handle UserQ restore allocation failures.
+30abfe9cd93f -> f236507f392f943d54a9605292997f1d9dda4f6e drm/amdgpu: Set UserQ gang quantum to 1.25 ms.
+9a7ebd06b758 -> 639d64648f402e68c1e21d99dd18551a6cfe604a drm/amdgpu: Fix HMM range retries.
+355ebabb8620 -> 8d27709865c2d37eee3c8f17a78a9b64b0c03990 drm/amdgpu: Fix UserQ userptr restoration.
+0606b8cdf614 -> b243fa489a7e9c055599d932670eb5b222b3270f drm/amdgpu: Allow interrupting UserQ restore retries.
