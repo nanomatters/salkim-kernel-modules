@@ -1107,7 +1107,7 @@ amdgpu_vm_tlb_flush(struct amdgpu_vm_update_params *params,
 
 	tlb_cb->vm = vm;
 	if (fence && !dma_fence_add_callback(fence, &tlb_cb->cb,
-					      amdgpu_vm_tlb_seq_cb)) {
+					     amdgpu_vm_tlb_seq_cb)) {
 		dma_fence_put(vm->last_seq_flush);
 		vm->last_seq_flush = dma_fence_get(fence);
 	} else {
@@ -1118,7 +1118,7 @@ amdgpu_vm_tlb_flush(struct amdgpu_vm_update_params *params,
 	/* The check for need_tlb_fence should be dropped once we
 	 * sort out the issues with KIQ/MES TLB invalidation timeouts.
 	 */
-	if (fence && !params->unlocked && vm->need_tlb_fence) {
+	if (!params->unlocked && vm->need_tlb_fence) {
 		amdgpu_vm_tlb_fence_create(params->adev, vm, fence,
 					   &vm->last_tlb_inv);
 
