@@ -60,7 +60,6 @@ extern "C" {
 #define DRM_AMDGPU_USERQ_WAIT		0x18
 #define DRM_AMDGPU_GEM_LIST_HANDLES	0x19
 #define DRM_AMDGPU_PROC_OPTIONS		0x1A
-#define DRM_AMDGPU_GEM_VA_BATCH		0x1C
 
 #define DRM_IOCTL_AMDGPU_GEM_CREATE	DRM_IOWR(DRM_COMMAND_BASE + DRM_AMDGPU_GEM_CREATE, union drm_amdgpu_gem_create)
 #define DRM_IOCTL_AMDGPU_GEM_MMAP	DRM_IOWR(DRM_COMMAND_BASE + DRM_AMDGPU_GEM_MMAP, union drm_amdgpu_gem_mmap)
@@ -83,102 +82,6 @@ extern "C" {
 #define DRM_IOCTL_AMDGPU_USERQ_WAIT	DRM_IOWR(DRM_COMMAND_BASE + DRM_AMDGPU_USERQ_WAIT, struct drm_amdgpu_userq_wait)
 #define DRM_IOCTL_AMDGPU_GEM_LIST_HANDLES DRM_IOWR(DRM_COMMAND_BASE + DRM_AMDGPU_GEM_LIST_HANDLES, struct drm_amdgpu_gem_list_handles)
 #define DRM_IOCTL_AMDGPU_PROC_OPTIONS	DRM_IOWR(DRM_COMMAND_BASE + DRM_AMDGPU_PROC_OPTIONS, struct drm_amdgpu_proc_options)
-#define DRM_IOCTL_AMDGPU_GEM_VA_BATCH \
-	DRM_IOW(DRM_COMMAND_BASE + DRM_AMDGPU_GEM_VA_BATCH, struct drm_amdgpu_gem_va_batch)
-
-/* Local, versioned ABI: probe INFO first; never infer support from DRM minor. */
-#define AMDGPU_INFO_GEM_VA_BATCH		0x25
-#define AMDGPU_GEM_VA_BATCH_COOKIE	0x53414c4b56414203ULL
-#define AMDGPU_GEM_VA_BATCH_MAX_OPS	4096
-
-/* The caller has completed the dependencies of the replaced ranges.
- * Eligible retirements may omit implicit rendering waits. CS update waits,
- * movement dependencies and invalidation rules are unchanged.
- */
-#define AMDGPU_GEM_VA_BATCH_WAIT_COMPLETE	(1U << 0)
-
-/* Publish completion of page-table updates and required TLB invalidation.
- * The caller supplies a nonzero output syncobj handle and timeline point.
- */
-#define AMDGPU_GEM_VA_BATCH_VM_TIMELINE	(1U << 1)
-
-/* Remove every mapping in each range. Each operation's handle, flags and
- * offset_in_bo must be zero. Cannot be combined with NO_CS_WAIT.
- */
-#define AMDGPU_GEM_VA_BATCH_CLEAR		(1U << 3)
-
-/* Insert mappings only into empty ranges. Existing mappings and overlapping
- * operations reject the entire batch. Cannot be combined with CLEAR or
- * NO_CS_WAIT.
- */
-#define AMDGPU_GEM_VA_BATCH_MAP		(1U << 4)
-
-struct drm_amdgpu_info_gem_va_batch {
-	__u64 cookie;
-	__u32 max_ops;
-	__u32 reserved;
-	/* Optional extension: zero the query buffer before probing older kernels. */
-	__u64 features;
-};
-
-/* Operations run in array order: MAP or CLEAR when requested, else REPLACE.
- * REPLACE with PRT and handle 0 unbinds a range.
- * DELAY_UPDATE is not accepted; the kernel manages pending updates.
- */
-struct drm_amdgpu_gem_va_batch_op {
-	__u32 handle;
-	__u32 flags;
-	__u64 va_address;
-	__u64 offset_in_bo;
-	__u64 map_size;
-};
-
-/* Batched GEM_VA acceptance. Probe INFO and match the cookie before use.
- * Optional flags must be advertised in features. KFD VMs are not supported.
- * Both CPU and SDMA page-table updates are supported. User-queue VMs require
- * VM_TIMELINE.
- *
- * Without VM_TIMELINE, reserved fields must be zero and a negative ioctl return
- * leaves every mapping unchanged. A zero return accepts the entire array,
- * in order. The request is input-only, so no copy-out can fail
- * after acceptance. There is no partial count, secondary status or safe replay
- * of a successful request.
- *
- * Acceptance does not mean GPU completion. As with GEM_VA, page-table updates
- * may remain pending when the VM is evicted or an update fails. The kernel keeps
- * that work for command-submission validation, which must complete preparation
- * successfully before submitting commands. Existing update-fence dependencies
- * and TLB-invalidation rules remain in effect. Persistent update failures are
- * reported by command submission, not by replaying the accepted batch.
- * No userspace semaphore is signaled in this mode.
- *
- * With VM_TIMELINE, zero means all mappings were accepted and the output point
- * was published. Wait for that point before using the mappings. Completion
- * covers every affected BO, page directories and required TLB invalidation.
- * Asynchronous failures remain recorded on the VM. Once observed, they fail
- * later mapping and CS ioctls, scheduler jobs and USERQ_WAIT checks. This does
- * not stop running user queues or clients that bypass USERQ_WAIT.
- * EBUSY means the VM or a target BO is not resident and nothing was changed.
- * EIO is terminal. Mappings may already have changed and the request must not
- * be replayed or followed by GPU work using this VM. Other errors leave mappings
- * unchanged. No point is published on an ioctl error. The caller must serialize
- * updates to its output timeline and advance the point only on success.
- * The WAIT_COMPLETE flag retains its independent meaning in both modes.
- */
-struct drm_amdgpu_gem_va_batch {
-	__u64 cookie;
-	__u64 operations;
-	__u32 count;
-	__u32 flags;
-	union {
-		__u64 reserved[2];
-		struct {
-			__u32 vm_timeline_syncobj_out;
-			__u32 pad;
-			__u64 vm_timeline_point;
-		};
-	};
-};
 
 /**
  * DOC: memory domains
@@ -441,17 +344,6 @@ union drm_amdgpu_ctx {
 #define AMDGPU_USERQ_CREATE_FLAGS_QUEUE_PRIORITY_HIGH 3 /* admin only */
 /* for queues that need access to protected content */
 #define AMDGPU_USERQ_CREATE_FLAGS_QUEUE_SECURE  (1 << 2)
-/*
- * Independent in-process priority within the selected global priority band.
- * Bits 4..7 contain a signed two's-complement value from -7 to 7. Larger
- * values request higher priority. The -8 encoding is reserved.
- * Without RELATIVE_PRIORITY, the value bits must be zero and legacy
- * scheduling is preserved. Query AMDGPU_HW_IP_CAP_USERQ_RELATIVE_PRIORITY
- * before using these flags.
- */
-#define AMDGPU_USERQ_CREATE_FLAGS_RELATIVE_PRIORITY (1 << 3)
-#define AMDGPU_USERQ_CREATE_FLAGS_RELATIVE_PRIORITY_SHIFT 4
-#define AMDGPU_USERQ_CREATE_FLAGS_RELATIVE_PRIORITY_MASK (0xf << 4)
 
 /*
  * This structure is a container to pass input configuration
@@ -991,15 +883,6 @@ struct drm_amdgpu_gem_list_handles_entry {
 /* Delay the page table update till the next CS */
 #define AMDGPU_VM_DELAY_UPDATE		(1 << 0)
 
-/*
- * UNMAP only: userspace has completed every access through this VA mapping.
- * Skip rendering dependencies for its retirement, but retain memory movement,
- * page-table update and TLB invalidation ordering. Can be combined only with
- * AMDGPU_VM_DELAY_UPDATE. This does not make the unmap complete synchronously.
- * Query AMDGPU_IDS_FLAGS_VM_UNMAP_EXPLICIT_SYNC before using this flag.
- */
-#define AMDGPU_VM_UNMAP_EXPLICIT_SYNC	(1 << 10)
-
 /* Mapping flags */
 /* readable mapping */
 #define AMDGPU_VM_PAGE_READABLE		(1 << 1)
@@ -1217,7 +1100,6 @@ struct drm_amdgpu_cs_chunk_cp_gfx_shadow {
 #define AMDGPU_IDS_FLAGS_TMZ			0x04
 #define AMDGPU_IDS_FLAGS_CONFORMANT_TRUNC_COORD	0x08
 #define AMDGPU_IDS_FLAGS_GANG_SUBMIT		0x10
-#define AMDGPU_IDS_FLAGS_VM_UNMAP_EXPLICIT_SYNC	0x20
 
 /*
  *  Query h/w info: Flag identifying VF/PF/PT mode
@@ -1435,12 +1317,6 @@ struct drm_amdgpu_info {
 			__u32 id;
 			__u32 _pad;
 		} mode_crtc;
-
-		struct {
-			/* Zero probes legacy batches. VM_TIMELINE opts into that mode. */
-			__u32 flags;
-			__u32 pad;
-		} gem_va_batch;
 
 		struct {
 			/** AMDGPU_HW_IP_* */
@@ -1668,9 +1544,6 @@ struct drm_amdgpu_info_device {
 	/* Userq IP mask (1 << AMDGPU_HW_IP_*) */
 	__u32 userq_ip_mask;
 };
-
-/* UserQ creation accepts an independent signed in-process priority. */
-#define AMDGPU_HW_IP_CAP_USERQ_RELATIVE_PRIORITY (1ULL << 0)
 
 struct drm_amdgpu_info_hw_ip {
 	/** Version of h/w IP */

@@ -169,6 +169,12 @@ struct amdgpu_usermode_queue *amdgpu_userq_get(struct amdgpu_userq_mgr *uq_mgr, 
 void amdgpu_userq_put(struct amdgpu_usermode_queue *queue);
 
 int amdgpu_userq_ioctl(struct drm_device *dev, void *data, struct drm_file *filp);
+int amdgpu_userq_create_relative(struct drm_device *dev,
+				 union drm_amdgpu_userq *args,
+				 struct drm_file *filp, int priority,
+				 struct amdgpu_usermode_queue **created_queue);
+void amdgpu_userq_create_rollback(struct drm_file *filp, u32 qid,
+				  struct amdgpu_usermode_queue *queue);
 
 int amdgpu_userq_mgr_init(struct amdgpu_userq_mgr *userq_mgr, struct drm_file *file_priv,
 			  struct amdgpu_device *adev);
