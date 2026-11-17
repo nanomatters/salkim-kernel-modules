@@ -381,3 +381,4 @@ e020129f13e0 -> 7679a752749a9a5776a4b7ff6c3244a212202b61 drm/amdgpu: Separate sp
 
 Additional salkim-7.3 ports:
 d411d0897257 drm/amdgpu: Prioritize revalidation of evicted private BOs.
+3f5324ca72ca drm/amdgpu: Validate high-priority BO-list entries first.
