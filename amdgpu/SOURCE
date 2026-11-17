@@ -5,8 +5,8 @@ Revision: 0606b8cdf614c4cae0d57095896f81cf5ecbbfea
 
 All non-display AMD implementation files match that target, apart from the
 standalone trace-header include path and preserved provenance/comments.
-The private amdgpu_salkim.h UAPI is byte-identical to the target and bundled
-RADV. The standard AMDGPU header no longer carries the old local batching,
+Subsequent kernel ports are listed below. The private amdgpu_salkim.h
+UAPI is kept in sync with the bundled RADV. The standard AMDGPU header no longer carries the old local batching,
 unmap or relative-priority flag extensions. The source tree keeps its
 external-module Kbuild and Linux 7.3.x build restriction.
 
@@ -378,3 +378,6 @@ e020129f13e0 -> 7679a752749a9a5776a4b7ff6c3244a212202b61 drm/amdgpu: Separate sp
 9a7ebd06b758 -> 639d64648f402e68c1e21d99dd18551a6cfe604a drm/amdgpu: Fix HMM range retries.
 355ebabb8620 -> 8d27709865c2d37eee3c8f17a78a9b64b0c03990 drm/amdgpu: Fix UserQ userptr restoration.
 0606b8cdf614 -> b243fa489a7e9c055599d932670eb5b222b3270f drm/amdgpu: Allow interrupting UserQ restore retries.
+
+Additional salkim-7.3 ports:
+d411d0897257 drm/amdgpu: Prioritize revalidation of evicted private BOs.
