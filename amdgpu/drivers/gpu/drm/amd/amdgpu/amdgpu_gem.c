@@ -1202,7 +1202,7 @@ static void amdgpu_va_batch_completion_cb(struct dma_fence *f,
 			break;
 		}
 	}
-	atomic64_inc(&done->vm->tlb_seq);
+	atomic64_inc(&done->vm->completed_bind_seq);
 	/* Drop completed ancestry instead of retaining every older bind. */
 	done->updates = NULL;
 	dma_fence_put(f);

@@ -120,9 +120,6 @@ static void amdgpu_vm_sdma_submit(struct amdgpu_vm_update_params *p)
 	}
 	amdgpu_ring_pad_ib(ring, ib);
 
-	if (p->needs_flush)
-		atomic64_inc(&p->vm->tlb_seq);
-
 	WARN_ON(ib->length_dw > p->num_dw_left);
 	f = amdgpu_job_submit(p->job);
 	p->job = NULL;
@@ -155,13 +152,14 @@ static int amdgpu_vm_sdma_commit(struct amdgpu_vm_update_params *p,
 {
 	amdgpu_vm_sdma_submit(p);
 
-	if (fence && !p->immediate && p->last_fence) {
+	if (fence && (!p->immediate || p->needs_flush) && p->last_fence) {
 		/*
 		 * Most hw generations now have a separate queue for page table
 		 * updates, but when the queue is shared with userspace we need
 		 * the extra CPU round trip to correctly flush the TLB.
 		 */
-		set_bit(DRM_SCHED_FENCE_DONT_PIPELINE, &p->last_fence->flags);
+		if (!p->immediate)
+			set_bit(DRM_SCHED_FENCE_DONT_PIPELINE, &p->last_fence->flags);
 		swap(*fence, p->last_fence);
 	}
 	dma_fence_put(p->last_fence);
