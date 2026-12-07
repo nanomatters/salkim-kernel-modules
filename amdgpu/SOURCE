@@ -388,3 +388,10 @@ da7a1b8f6418287da319895a35a4018b6a794a47. The GFX9 reset pair also
 includes the earlier prerequisite 646c40eb9c87. Full fence timestamp
 ordering requires the dma-fence fix 22b496b8716a and scheduler fix
 a18ae57cfd01 in the host kernel.
+
+The December 7, 2026 sync includes the Linux 7.3.8 AMD driver fixes and
+the driver backports through amdgpu-7.3 3bb2ea36910beeb77db4be81bfc4bbf67e9ad75e.
+The standalone UserQ code keeps the write-pointer bounds checks from
+salkim-7.3 d2849fce9dacccc24832f95c5b486efb3a80a6b5 and uses the
+upstream offset field from 1e3f8ba39730. The two TTM backports in
+amdgpu-7.3 (305ba2c1add4 and 7844dbbe02db) belong to the host kernel.
