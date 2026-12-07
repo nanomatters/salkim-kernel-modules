@@ -259,7 +259,7 @@ struct amdgpu_vm { struct amdgpu_bo_va_mapping *mapping; };
 struct amdgpu_userq_obj { struct amdgpu_bo *obj; u64 gpu_addr; };
 struct userq_props { u64 wptr_gpu_addr; };
 struct amdgpu_usermode_queue { struct amdgpu_vm *vm; struct userq_props *userq_prop;
-                              struct amdgpu_userq_obj wptr_obj; u64 wptr_bo_offset; };
+                              struct amdgpu_userq_obj wptr_obj; u64 wptr_offset; };
 struct amdgpu_userq_mgr { int evf_mgr; };
 struct amdgpu_device { int unused; };
 static int pd_error, bo_error, map_error, attach_error, gart_error;
@@ -349,7 +349,7 @@ int main(void)
             assert(mes_userq_create_wptr_mapping(&adev, &mgr, &queue, props.wptr_gpu_addr) == 0);
             assert(queue.wptr_obj.obj == &bo && bo.refs == 1);
             assert(queue.wptr_obj.gpu_addr == 0x2000000 + mapping_offset + offset);
-            assert(queue.wptr_bo_offset == mapping_offset + offset);
+            assert(queue.wptr_offset == mapping_offset + offset);
             amdgpu_bo_unref(&queue.wptr_obj.obj);
             mc_cases++;
         }

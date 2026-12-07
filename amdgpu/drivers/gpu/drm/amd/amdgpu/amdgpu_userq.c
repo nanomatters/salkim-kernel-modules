@@ -1323,8 +1323,7 @@ retry_lock:
 		ret = amdgpu_ttm_alloc_gart(&bo->tbo);
 		if (ret)
 			goto unlock_all;
-		queue->wptr_obj.gpu_addr = amdgpu_bo_gpu_offset(bo) +
-					    queue->wptr_bo_offset;
+		queue->wptr_obj.gpu_addr = amdgpu_bo_gpu_offset(bo) + queue->wptr_offset;
 	}
 
 	/* Preserve mappings of BOs already locked by this restore operation. */

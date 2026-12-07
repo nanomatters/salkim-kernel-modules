@@ -140,7 +140,7 @@ struct amdgpu_device { bool debug_vm; int notifier_lock; };
 struct xarray { void *values[16]; unsigned long keys[16]; };
 struct amdgpu_userq_mgr { struct amdgpu_device *adev; struct xarray userq_xa; int userq_mutex; };
 struct amdgpu_usermode_queue { struct { struct amdgpu_bo *obj; uint64_t gpu_addr; } wptr_obj;
-                              uint64_t wptr_bo_offset; };
+                              uint64_t wptr_offset; };
 struct amdgpu_fpriv { struct amdgpu_userq_mgr userq_mgr; struct amdgpu_vm vm; struct amdgpu_bo_va *prt_va; int evf_mgr; };
 struct amdgpu_hmm_range { struct hmm_range hmm_range; struct amdgpu_bo *bo; };
 struct ttm_operation_ctx { bool interruptible, no_wait_gpu; };
@@ -560,7 +560,7 @@ static int amdgpu_userq_restore_all(struct amdgpu_userq_mgr *manager)
     struct amdgpu_usermode_queue *queue;
     unsigned long index;
     xa_for_each(&manager->userq_xa, index, queue)
-        assert(queue->wptr_obj.gpu_addr == bo_mc_base + queue->wptr_bo_offset);
+        assert(queue->wptr_obj.gpu_addr == bo_mc_base + queue->wptr_offset);
     (void)index;
     restored++;
     return 0;
@@ -662,14 +662,14 @@ int main(void)
         setup();
         struct amdgpu_usermode_queue moved = {
             .wptr_obj = {.obj = &target_bo, .gpu_addr = bo_mc_base + offsets[i]},
-            .wptr_bo_offset = offsets[i],
+            .wptr_offset = offsets[i],
         };
         fpriv.userq_mgr.userq_xa.values[0] = &moved;
         for (unsigned move = 0; move < 2; move++) {
             bo_mc_base += 0x100000;
             target_resource.mem_type = TTM_PL_SYSTEM;
             assert(amdgpu_userq_vm_validate_and_restore_queue(&fpriv.userq_mgr) == 0);
-            assert(moved.wptr_bo_offset == offsets[i]);
+            assert(moved.wptr_offset == offsets[i]);
             assert(moved.wptr_obj.gpu_addr == bo_mc_base + offsets[i]);
             assert(restored == move + 1 && !target_resv.owner);
         }
