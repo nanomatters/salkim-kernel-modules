@@ -395,3 +395,8 @@ The standalone UserQ code keeps the write-pointer bounds checks from
 salkim-7.3 d2849fce9dacccc24832f95c5b486efb3a80a6b5 and uses the
 upstream offset field from 1e3f8ba39730. The two TTM backports in
 amdgpu-7.3 (305ba2c1add4 and 7844dbbe02db) belong to the host kernel.
+
+The December 11, 2026 sync includes the AMD driver backports through
+amdgpu-7.3 ae1a9dbd8aa4 and the VM fence-chain integration from
+salkim-7.3 87aa5fa2426d. The standalone driver retains its Linux 7.3
+host interfaces.
