@@ -17,7 +17,8 @@ class UserqFenceTests(unittest.TestCase):
     def test_implicit_ownership_and_explicit_waits(self):
         source = (AMD / 'amdgpu_userq_fence.c').read_text()
         names = ('to_amdgpu_userq_fence', 'amdgpu_userq_fence_driver_alloc',
-                 'amdgpu_userq_fence_is_same_client', 'amdgpu_userq_wait_count_fences',
+                 'amdgpu_userq_fence_is_same_client', 'amdgpu_userq_fence_is_same_device',
+                 'amdgpu_userq_wait_count_fences',
                  'amdgpu_userq_wait_add_fence', 'amdgpu_userq_wait_return_fence_info')
         functions = []
         for name in names:
@@ -75,7 +76,7 @@ struct dma_fence {
 #define TASK_COMM_LEN 16
 ACTUAL_STRUCTURES
 struct amdgpu_device { int unused; };
-struct amdgpu_userq_mgr { int unused; };
+struct amdgpu_userq_mgr { struct amdgpu_device *adev; };
 struct amdgpu_fpriv { struct amdgpu_userq_mgr userq_mgr; };
 struct drm_file { u64 client_id; struct amdgpu_fpriv *driver_priv; };
 struct drm_device { void *dev; };
@@ -391,7 +392,7 @@ static void check_mixed_dependencies(struct drm_file *file,
 int main(void)
 {
     struct amdgpu_device dev = {0};
-    struct amdgpu_fpriv fpriv = {0};
+    struct amdgpu_fpriv fpriv = {.userq_mgr.adev = &dev};
     struct drm_file file = {.client_id = UINT64_C(0x100000007), .driver_priv = &fpriv};
     struct amdgpu_userq_fence_driver *own, *other;
     assert(amdgpu_userq_fence_driver_alloc(&dev, file.client_id, &own) == 0);

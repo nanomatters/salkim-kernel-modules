@@ -963,7 +963,8 @@ wait_fences:
 			if (r < 0)
 				goto free_fences;
 		}
-		if (!to_amdgpu_userq_fence(fences[i])) {
+		/* The wait queue's VM maps only its own device's seq64 BO. */
+		if (!amdgpu_userq_fence_is_same_device(userq_mgr->adev, fences[i])) {
 			r = dma_fence_wait(fences[i], true);
 			if (r)
 				goto free_fences;
@@ -992,10 +993,10 @@ wait_fences:
 		struct amdgpu_userq_fence *userq_fence;
 		u32 index;
 
-		userq_fence = to_amdgpu_userq_fence(fences[i]);
-		if (!userq_fence)
+		if (!amdgpu_userq_fence_is_same_device(userq_mgr->adev, fences[i]))
 			continue;
 
+		userq_fence = to_amdgpu_userq_fence(fences[i]);
 		fence_drv = userq_fence->fence_drv;
 		/*
 		 * We need to make sure the user queue release their reference
