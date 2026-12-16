@@ -400,3 +400,8 @@ The December 11, 2026 sync includes the AMD driver backports through
 amdgpu-7.3 ae1a9dbd8aa4 and the VM fence-chain integration from
 salkim-7.3 87aa5fa2426d. The standalone driver retains its Linux 7.3
 host interfaces.
+
+The December 16, 2026 sync includes the CSA mapping fix and 47 AMD
+backports through amdgpu-7.3 1afdb207ae6c. The secondary KFD context
+takes its memory reference after ID allocation. The module retains its
+existing task reference there. KFD tests match salkim-7.3 959f9762f6a3.
