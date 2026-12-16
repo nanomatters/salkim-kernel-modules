@@ -405,3 +405,8 @@ The December 16, 2026 sync includes the CSA mapping fix and 47 AMD
 backports through amdgpu-7.3 1afdb207ae6c. The secondary KFD context
 takes its memory reference after ID allocation. The module retains its
 existing task reference there. KFD tests match salkim-7.3 959f9762f6a3.
+
+The next December 16 backports through amdgpu-7.3 58864139b971 cover
+cross-device UserQ waits, VM invalidation engines and refresh limits.
+The module has no HDMI VRR fallback in the connector, so only the
+FreeSync range check applies there. UserQ tests match salkim-7.3 e7de03099332.
