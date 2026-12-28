@@ -1307,6 +1307,357 @@ TEST(iocp_pending_limit)
 	close(uffd);
 }
 
+static int read_packet(int port, struct ntsync_iocp_packet *packet)
+{
+	struct ntsync_iocp_remove_args args = {
+		.count = 1, .packets = (uintptr_t)packet, .timeout = get_abs_timeout(2000),
+	};
+
+	return ioctl(port, NTSYNC_IOC_IOCP_REMOVE_BATCH, &args);
+}
+
+TEST(file_read)
+{
+	struct ntsync_iocp_args create = {.version = NTSYNC_IOCP_VERSION};
+	struct ntsync_event_args manual = {.manual = 1, .signaled = 1};
+	struct ntsync_file_config cfg = {.port = -1};
+	struct ntsync_iocp_packet packet;
+	struct ntsync_file_read args = {0};
+	struct ntsync_file_cancel cancel = {.flags = NTSYNC_CANCEL_WAIT};
+	struct ntsync_wait_args wait = {.count = 1, .owner = 42};
+	struct ntsync_iocp_info info;
+	__u32 iosb[4];
+	__u32 prev;
+	char data[16] = {0};
+	int dev, other, file, event, foreign, port, dupfd, pipes[2];
+
+	dev = open("/dev/ntsync", O_CLOEXEC | O_RDONLY);
+	ASSERT_LE(0, dev);
+	other = open("/dev/ntsync", O_CLOEXEC | O_RDONLY);
+	ASSERT_LE(0, other);
+	file = ioctl(dev, NTSYNC_IOC_CREATE_EVENT, &manual);
+	event = ioctl(dev, NTSYNC_IOC_CREATE_EVENT, &manual);
+	foreign = ioctl(other, NTSYNC_IOC_CREATE_EVENT, &manual);
+	port = ioctl(dev, NTSYNC_IOC_CREATE_IOCP, &create);
+	ASSERT_LE(0, file);
+	ASSERT_LE(0, event);
+	ASSERT_LE(0, foreign);
+	ASSERT_LE(0, port);
+	dupfd = dup(file);
+	ASSERT_LE(0, dupfd);
+	args.fd = memfd_create("ntsync-read", MFD_CLOEXEC);
+	ASSERT_LE(0, args.fd);
+	ASSERT_EQ(8, write(args.fd, "abcdefgh", 8));
+	args.buffer = (uintptr_t)data;
+	args.iosb = (uintptr_t)iosb;
+	args.length = sizeof(data);
+	args.event = event;
+	args.offset = 3;
+	args.value = 0x1234567887654321ULL;
+
+	/* All rejection paths must leave the caller's events alone. */
+	ASSERT_EQ(-1, ioctl(file, NTSYNC_IOC_FILE_READ, &args));
+	ASSERT_EQ(EOPNOTSUPP, errno);
+	cfg.port = foreign;
+	ASSERT_EQ(-1, ioctl(file, NTSYNC_IOC_FILE_CONFIG, &cfg));
+	ASSERT_EQ(EBADF, errno);
+	cfg.port = event;
+	ASSERT_EQ(-1, ioctl(file, NTSYNC_IOC_FILE_CONFIG, &cfg));
+	ASSERT_EQ(EINVAL, errno);
+	cfg.port = -1;
+	ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_CONFIG, &cfg));
+	ASSERT_EQ(-1, ioctl(file, NTSYNC_IOC_FILE_CANCEL, &cancel));
+	EXPECT_EQ(EINVAL, errno);
+	cancel.flags |= NTSYNC_CANCEL_THREAD;
+	ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_CANCEL, &cancel));
+	args.event = foreign;
+	ASSERT_EQ(-1, ioctl(file, NTSYNC_IOC_FILE_READ, &args));
+	ASSERT_EQ(EBADF, errno);
+	args.event = event;
+	args.flags = 2;
+	ASSERT_EQ(-1, ioctl(file, NTSYNC_IOC_FILE_READ, &args));
+	ASSERT_EQ(EINVAL, errno);
+	args.flags = 0;
+	{
+		int fd = args.fd;
+
+		ASSERT_EQ(0, pipe(pipes));
+
+		args.fd = pipes[0];
+		ASSERT_EQ(-1, ioctl(file, NTSYNC_IOC_FILE_READ, &args));
+		ASSERT_EQ(EOPNOTSUPP, errno);
+		args.fd = fd;
+	}
+	check_event_state(event, 1, 1);
+	check_event_state(file, 1, 1);
+
+	/* Event-only, short read, 32-bit IOSB and untouched following words. */
+	memset(iosb, 0xcc, sizeof(iosb));
+	args.flags = NTSYNC_READ_IOSB32;
+	ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_READ, &args));
+	wait.objs = (uintptr_t)&event;
+	wait.timeout = get_abs_timeout(2000);
+	ASSERT_EQ(0, ioctl(dev, NTSYNC_IOC_WAIT_ANY, &wait));
+	EXPECT_EQ(0, iosb[0]);
+	EXPECT_EQ(5, iosb[1]);
+	EXPECT_EQ(0xccccccccU, iosb[2]);
+	EXPECT_EQ(0, memcmp(data, "defgh\0", 6));
+	EXPECT_EQ(8, lseek(args.fd, 0, SEEK_CUR));
+
+	/* Associate through a duplicate, use the file as the wait handle. */
+	cfg.key = 0xfedcba9876543210ULL;
+	cfg.port = port;
+	ASSERT_EQ(0, ioctl(dupfd, NTSYNC_IOC_FILE_CONFIG, &cfg));
+	cfg.key++;
+	EXPECT_EQ(-1, ioctl(file, NTSYNC_IOC_FILE_CONFIG, &cfg));
+	EXPECT_EQ(EBUSY, errno);
+	cfg.key--;
+	args.event = -1;
+	args.flags = 0;
+	memset(iosb, 0xcc, sizeof(iosb));
+	ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_READ, &args));
+	ASSERT_EQ(0, read_packet(port, &packet));
+	EXPECT_EQ(0, packet.status);
+	EXPECT_EQ(5, packet.information);
+	EXPECT_EQ(args.value, packet.value);
+	EXPECT_EQ(cfg.key, packet.key);
+	EXPECT_EQ(0, iosb[0]);
+	EXPECT_EQ(5, iosb[2]);
+	EXPECT_EQ(0, iosb[3]);
+	check_event_state(file, 1, 1);
+
+	cfg.flags = NTSYNC_FILE_SKIP_EVENT;
+	ASSERT_EQ(0, ioctl(dupfd, NTSYNC_IOC_FILE_CONFIG, &cfg));
+	ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_EVENT_RESET, &prev));
+	args.offset = 8;
+	ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_READ, &args));
+	ASSERT_EQ(0, read_packet(port, &packet));
+	EXPECT_EQ(0xc0000011U, (__u32)packet.status);
+	EXPECT_EQ(0, packet.information);
+	EXPECT_EQ(0xc0000011U, iosb[0]);
+	check_event_state(file, 0, 1);
+	args.event = event;
+	args.offset = 0;
+	args.value = 0;
+	ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_READ, &args));
+	wait.timeout = get_abs_timeout(2000);
+	ASSERT_EQ(0, ioctl(dev, NTSYNC_IOC_WAIT_ANY, &wait));
+	EXPECT_EQ(0, iosb[0]);
+	EXPECT_EQ(8, iosb[2]);
+	ASSERT_EQ(0, ioctl(port, NTSYNC_IOC_IOCP_READ, &info));
+	EXPECT_EQ(0, info.depth);
+
+	close(pipes[0]);
+	close(pipes[1]);
+	close(args.fd);
+	close(dupfd);
+	close(foreign);
+	close(event);
+	close(file);
+	close(port);
+	close(other);
+	close(dev);
+}
+
+struct cancel_thread_args {
+	int file;
+	struct ntsync_file_cancel cancel;
+};
+
+static void *cancel_other_thread(void *ptr)
+{
+	struct cancel_thread_args *args = ptr;
+	int ret = ioctl(args->file, NTSYNC_IOC_FILE_CANCEL, &args->cancel);
+
+	return (void *)(intptr_t)(ret < 0 ? errno : 0);
+}
+
+/*
+ * Keep the destination page missing until cancellation or association
+ * completes. This exercises the race independently of storage latency.
+ */
+TEST(file_read_inflight)
+{
+	struct ntsync_iocp_args create = {.version = NTSYNC_IOCP_VERSION};
+	struct ntsync_event_args manual = {.manual = 1, .signaled = 1};
+	struct ntsync_file_config cfg = {.port = -1};
+	struct ntsync_iocp_packet packet = {0};
+	struct ntsync_file_cancel cancel = {0};
+	struct ntsync_file_read args = {.value = 1, .length = 4};
+	struct uffdio_register reg = {.mode = UFFDIO_REGISTER_MODE_MISSING};
+	struct uffdio_api api = {.api = UFFD_API};
+	struct uffdio_zeropage zero = {0};
+	struct uffd_msg msg;
+	struct pollfd pollfd = {.events = POLLIN};
+	size_t len = sysconf(_SC_PAGESIZE);
+	__u64 iosb[2] = {0};
+	int fd, file, event, port, i;
+	void *buf;
+
+	pollfd.fd = syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK);
+	if (pollfd.fd < 0)
+		SKIP(return, "userfaultfd kernel faults are unavailable");
+	ASSERT_EQ(0, ioctl(pollfd.fd, UFFDIO_API, &api));
+	buf = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	ASSERT_NE(MAP_FAILED, buf);
+	reg.range.start = (uintptr_t)buf;
+	reg.range.len = len;
+	ASSERT_EQ(0, ioctl(pollfd.fd, UFFDIO_REGISTER, &reg));
+	zero.range = reg.range;
+	fd = open("/dev/ntsync", O_CLOEXEC | O_RDONLY);
+	ASSERT_LE(0, fd);
+	file = ioctl(fd, NTSYNC_IOC_CREATE_EVENT, &manual);
+	event = ioctl(fd, NTSYNC_IOC_CREATE_EVENT, &manual);
+	port = ioctl(fd, NTSYNC_IOC_CREATE_IOCP, &create);
+	ASSERT_LE(0, file);
+	ASSERT_LE(0, event);
+	ASSERT_LE(0, port);
+	ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_CONFIG, &cfg));
+	args.iosb = (uintptr_t)iosb;
+	args.buffer = (uintptr_t)buf;
+	for (i = 0; i < 3; i++) {
+		args.event = i == 2 ? -1 : event;
+		args.fd = memfd_create("ntsync-inflight", MFD_CLOEXEC);
+		ASSERT_LE(0, args.fd);
+		ASSERT_EQ(4, write(args.fd, "data", 4));
+		ASSERT_EQ(0, madvise(buf, len, MADV_DONTNEED));
+		iosb[0] = 0x103;
+		ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_READ, &args));
+		ASSERT_EQ(1, poll(&pollfd, 1, 2000));
+		ASSERT_EQ((ssize_t)sizeof(msg), read(pollfd.fd, &msg, sizeof(msg)));
+		ASSERT_EQ(UFFD_EVENT_PAGEFAULT, msg.event);
+		close(args.fd);
+		if (!i) {
+			cfg.flags = NTSYNC_FILE_DISABLE;
+			ASSERT_EQ(-1, ioctl(file, NTSYNC_IOC_FILE_CONFIG, &cfg));
+			EXPECT_EQ(EBUSY, errno);
+			cfg.flags = 0;
+			cfg.port = port;
+			cfg.key = 42;
+			ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_CONFIG, &cfg));
+		} else if (i == 1) {
+			struct cancel_thread_args other = {.file = file};
+			pthread_t thread;
+			void *result;
+
+			other.cancel.flags = NTSYNC_CANCEL_THREAD;
+			ASSERT_EQ(0, pthread_create(&thread, NULL, cancel_other_thread, &other));
+			ASSERT_EQ(0, pthread_join(thread, &result));
+			EXPECT_EQ(ENOENT, (intptr_t)result);
+			other.cancel.flags |= NTSYNC_CANCEL_WAIT;
+			ASSERT_EQ(0, pthread_create(&thread, NULL, cancel_other_thread, &other));
+			ASSERT_EQ(0, pthread_join(thread, &result));
+			EXPECT_EQ(0, (intptr_t)result);
+			cancel.iosb = args.iosb + 8;
+			ASSERT_EQ(-1, ioctl(file, NTSYNC_IOC_FILE_CANCEL, &cancel));
+			EXPECT_EQ(ENOENT, errno);
+			cancel.iosb = args.iosb;
+			cancel.flags = NTSYNC_CANCEL_THREAD;
+			ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_CANCEL, &cancel));
+			ASSERT_EQ(-1, ioctl(file, NTSYNC_IOC_FILE_CANCEL, &cancel));
+			EXPECT_EQ(ENOENT, errno);
+		} else {
+			check_event_state(file, 0, 1);
+			cfg.flags = NTSYNC_FILE_SKIP_EVENT;
+			ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_CONFIG, &cfg));
+		}
+		check_event_state(event, i == 2, 1);
+		EXPECT_EQ(0x103, iosb[0]);
+		ASSERT_EQ(-1, ioctl(port, NTSYNC_IOC_IOCP_REMOVE, &packet));
+		EXPECT_EQ(EAGAIN, errno);
+		ASSERT_EQ(0, ioctl(pollfd.fd, UFFDIO_ZEROPAGE, &zero));
+		ASSERT_EQ(0, read_packet(port, &packet));
+		EXPECT_EQ(42, packet.key);
+		EXPECT_EQ(1, packet.value);
+		EXPECT_EQ(i == 1 ? 0xc0000120U : 0U, (__u32)packet.status);
+		EXPECT_EQ(i == 1 ? 0 : 4, packet.information);
+		EXPECT_EQ((__u32)packet.status, iosb[0]);
+		EXPECT_EQ(packet.information, iosb[1]);
+		check_event_state(event, 1, 1);
+		if (i != 1)
+			EXPECT_EQ(0, memcmp(buf, "data", 4));
+		if (i == 2)
+			check_event_state(file, 0, 1);
+	}
+
+	/* Stall a full queue on one page. Another NT instance must still run. */
+	{
+		enum { count = 256 };
+		struct ntsync_iocp_info info;
+		__u64 results[count][2] = {0};
+		bool seen[count] = {0};
+		int dev2, file2, port2, faults;
+		char data[4];
+
+		args.fd = memfd_create("ntsync-queue", MFD_CLOEXEC);
+		ASSERT_LE(0, args.fd);
+		ASSERT_EQ(4, write(args.fd, "data", 4));
+		ASSERT_EQ(0, madvise(buf, len, MADV_DONTNEED));
+		for (i = 0; i < count; i++) {
+			args.iosb = (uintptr_t)results[i];
+			args.buffer = (uintptr_t)buf + 4 * i;
+			args.value = i + 1;
+			ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_READ, &args));
+		}
+		ASSERT_EQ(-1, ioctl(file, NTSYNC_IOC_FILE_READ, &args));
+		EXPECT_EQ(EAGAIN, errno);
+
+		/* A fifth read must make progress while four are blocked. */
+		for (faults = 0; faults < 5; faults++)
+			if (poll(&pollfd, 1, 2000) != 1 ||
+			    read(pollfd.fd, &msg, sizeof(msg)) != sizeof(msg) ||
+			    msg.event != UFFD_EVENT_PAGEFAULT)
+				break;
+
+		dev2 = open("/dev/ntsync", O_CLOEXEC | O_RDONLY);
+		ASSERT_LE(0, dev2);
+		file2 = ioctl(dev2, NTSYNC_IOC_CREATE_EVENT, &manual);
+		port2 = ioctl(dev2, NTSYNC_IOC_CREATE_IOCP, &create);
+		ASSERT_LE(0, file2);
+		ASSERT_LE(0, port2);
+		cfg.port = port2;
+		ASSERT_EQ(0, ioctl(file2, NTSYNC_IOC_FILE_CONFIG, &cfg));
+		args.iosb = (uintptr_t)iosb;
+		args.buffer = (uintptr_t)data;
+		ASSERT_EQ(0, ioctl(file2, NTSYNC_IOC_FILE_READ, &args));
+		ASSERT_EQ(0, read_packet(port2, &packet));
+		EXPECT_EQ(0, packet.status);
+		EXPECT_EQ(4, packet.information);
+		EXPECT_EQ(0, memcmp(data, "data", 4));
+		close(file2);
+		close(port2);
+		close(dev2);
+
+		cancel.iosb = 0;
+		cancel.flags = 0;
+		ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_CANCEL, &cancel));
+		ASSERT_EQ(0, ioctl(pollfd.fd, UFFDIO_ZEROPAGE, &zero));
+
+		/* Even previously canceled reads must have posted their packets. */
+		cancel.flags = NTSYNC_CANCEL_THREAD | NTSYNC_CANCEL_WAIT;
+		ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_CANCEL, &cancel));
+		ASSERT_EQ(0, ioctl(port, NTSYNC_IOC_IOCP_READ, &info));
+		EXPECT_EQ((__u32)count, info.depth);
+		EXPECT_EQ(5, faults);
+		for (i = 0; i < count; i++) {
+			ASSERT_EQ(0, read_packet(port, &packet));
+			ASSERT_LT(packet.value - 1, count);
+			EXPECT_FALSE(seen[packet.value - 1]);
+			seen[packet.value - 1] = true;
+			EXPECT_EQ(0xc0000120U, (__u32)packet.status);
+			EXPECT_EQ(0xc0000120U, results[packet.value - 1][0]);
+			EXPECT_EQ(0, results[packet.value - 1][1]);
+		}
+		close(args.fd);
+	}
+	close(file);
+	close(port);
+	close(event);
+	close(fd);
+	munmap(buf, len);
+	close(pollfd.fd);
+}
+
 TEST(iocp_wait_all)
 {
 	struct ntsync_iocp_packet packet = {0}, received;
