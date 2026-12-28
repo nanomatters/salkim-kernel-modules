@@ -50,7 +50,7 @@ semantics and remaining work.
 
 ### Experimental overlapped reads
 
-The same `ntsync-iocp-dkms` package can now submit buffered file reads
+The same `ntsync-iocp-dkms` package can submit overlapped file reads
 and signal an event or post to the file's existing completion port.
 A matching Wine build checks for read submission and thread-scoped
 cancellation at process startup. When both are available, ntsync takes
@@ -66,9 +66,11 @@ those that can submit reads but cannot wait for cancellation. Set
 `WINE_NTSYNC_ASYNC_READ=0` to restore that selection for comparison
 on a supported module.
 
-Wine queues eligible reads of every size directly to ntsync, including
-reads served from the page cache. Synchronous requests, APC callbacks,
-unbuffered I/O and unsupported descriptors keep their previous paths.
+Wine queues eligible reads of every size directly to ntsync. For handles
+opened with `FILE_FLAG_NO_BUFFERING`, matching Wine builds request direct
+I/O. Reads stay asynchronous when the filesystem or buffer alignment
+requires buffered I/O. Synchronous requests, APC callbacks and unsupported
+descriptors keep their previous paths.
 To verify that the driver accepts reads, look for `inproc_read_file`
 with `WINEDEBUG=+sync`. Disable tracing when measuring timing.
 

@@ -98,8 +98,8 @@ Interface
   permanently signaled. Pending packets are discarded and the reported queue
   depth becomes zero.
 
-Buffered file reads
--------------------
+Overlapped file reads
+---------------------
 
 The following optional ioctls operate on the manual-reset event that
 represents an open file. Existing version 1 ports also accept completions
@@ -119,11 +119,18 @@ All handles referring to one open file must use the same file event.
   userspace. Changing an existing binding or disabling submissions with
   reads outstanding fails with ``EBUSY``.
 
+  ``NTSYNC_FILE_PREFER_DIRECT`` requests direct I/O for future reads without
+  changing the file description shared by other threads. The worker uses
+  buffered I/O if the filesystem lacks support or rejects the alignment.
+  An explicit ``O_DIRECT`` descriptor retains its own alignment and error
+  semantics. Older modules reject the flag with ``EINVAL``. Callers can
+  retry configuration without it to keep asynchronous submission.
+
 ``NTSYNC_IOC_FILE_READ``
-  Submit a nonempty buffered read at an explicit 64-bit offset. The data
+  Submit a nonempty read at an explicit 64-bit offset. The data
   descriptor must support positioned reads. The driver accepts regular
   files on local block filesystems and tmpfs. The caller retains the
-  fallback path for unsupported files, including direct I/O and FUSE.
+  fallback path for unsupported files, including FUSE and network files.
 
   Set ``event`` to an event descriptor on the same device, or to -1 to
   wait on the file. A successful submission resets the selected event

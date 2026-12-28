@@ -86,6 +86,7 @@ struct ntsync_obj {
 			bool signaled;
 			bool file_enabled;
 			bool skip_event;
+			bool prefer_direct;
 			struct ntsync_obj *port;
 			__u64 key;
 			struct list_head reads;
@@ -1291,7 +1292,8 @@ static int ntsync_file_config(struct ntsync_obj *obj, void __user *argp)
 		return -EINVAL;
 	if (copy_from_user(&args, argp, sizeof(args)))
 		return -EFAULT;
-	if (args.flags & ~(NTSYNC_FILE_SKIP_EVENT | NTSYNC_FILE_DISABLE) ||
+	if (args.flags & ~(NTSYNC_FILE_SKIP_EVENT | NTSYNC_FILE_DISABLE |
+			   NTSYNC_FILE_PREFER_DIRECT) ||
 	    args.port < -1 || (args.port == -1 && args.key))
 		return -EINVAL;
 
@@ -1312,6 +1314,7 @@ static int ntsync_file_config(struct ntsync_obj *obj, void __user *argp)
 	} else {
 		obj->u.event.file_enabled = !(args.flags & NTSYNC_FILE_DISABLE);
 		obj->u.event.skip_event = args.flags & NTSYNC_FILE_SKIP_EVENT;
+		obj->u.event.prefer_direct = args.flags & NTSYNC_FILE_PREFER_DIRECT;
 		if (obj->u.event.skip_event)
 			obj->u.event.signaled = false;
 		if (!obj->u.event.port && port) {
@@ -1343,6 +1346,7 @@ struct ntsync_read_job {
 	const struct cred *cred;
 	struct pid *owner;
 	struct ntsync_read_drain *drain;
+	bool prefer_direct;
 	bool canceled;
 	bool finishing;
 };
@@ -1386,6 +1390,36 @@ static bool store_read_result(const struct ntsync_file_read *args, __u32 status,
 	return !put_user(status, (__u32 __user *)iosb);
 }
 
+static ssize_t ntsync_do_read(struct ntsync_read_job *job)
+{
+	const struct ntsync_file_read *args = &job->args;
+	void __user *buffer = u64_to_user_ptr(args->buffer);
+	struct file *file = job->file;
+	loff_t pos = args->offset;
+	struct iov_iter iter;
+
+	iov_iter_ubuf(&iter, ITER_DEST, buffer, args->length);
+	if (job->prefer_direct && (file->f_mode & FMODE_CAN_ODIRECT) &&
+	    !(file->f_flags & O_DIRECT)) {
+		struct kiocb iocb;
+		ssize_t ret;
+
+		/*
+		 * Keep the shared file description unchanged. A filesystem may
+		 * require stricter alignment than the guest volume reports.
+		 */
+		init_sync_kiocb(&iocb, file);
+		iocb.ki_pos = pos;
+		iocb.ki_flags |= IOCB_DIRECT;
+		ret = vfs_iocb_iter_read(file, &iocb, &iter);
+		if ((ret != -EINVAL && ret != -EOPNOTSUPP) || READ_ONCE(job->canceled))
+			return ret;
+
+		iov_iter_ubuf(&iter, ITER_DEST, buffer, args->length);
+	}
+	return vfs_iter_read(file, &iter, &pos, 0);
+}
+
 static void ntsync_read_work(struct work_struct *work)
 {
 	struct ntsync_read_job *job = container_of(work, struct ntsync_read_job, work);
@@ -1401,14 +1435,8 @@ static void ntsync_read_work(struct work_struct *work)
 	if (live) {
 		old = override_creds(job->cred);
 		kthread_use_mm(mm);
-		if (!READ_ONCE(job->canceled)) {
-			loff_t pos = args->offset;
-			struct iov_iter iter;
-
-			iov_iter_ubuf(&iter, ITER_DEST, u64_to_user_ptr(args->buffer),
-				      args->length);
-			ret = vfs_iter_read(job->file, &iter, &pos, 0);
-		}
+		if (!READ_ONCE(job->canceled))
+			ret = ntsync_do_read(job);
 	}
 
 	/*
@@ -1513,12 +1541,12 @@ static int ntsync_file_read(struct ntsync_obj *obj, void __user *argp)
 	inode = file_inode(file);
 	ret = -EOPNOTSUPP;
 	/*
-	 * Only buffered, positioned reads of regular storage files. Keep
-	 * devices, procfs, FUSE, network and direct I/O on the caller's path.
+	 * Only positioned reads of regular storage files. Keep devices,
+	 * procfs, FUSE and network files on the caller's path.
 	 */
 	if (!S_ISREG(inode->i_mode) || !(file->f_mode & FMODE_PREAD) ||
 	    !(file->f_mode & FMODE_READ) || !(file->f_mode & FMODE_CAN_READ) ||
-	    !file->f_op->read_iter || (file->f_flags & O_DIRECT) ||
+	    !file->f_op->read_iter ||
 	    inode->i_sb->s_magic == FUSE_SUPER_MAGIC ||
 	    (!(inode->i_sb->s_type->fs_flags & FS_REQUIRES_DEV) &&
 	     inode->i_sb->s_magic != TMPFS_MAGIC))
@@ -1564,6 +1592,7 @@ static int ntsync_file_read(struct ntsync_obj *obj, void __user *argp)
 		kfree(job->entry);
 		goto out_job;
 	}
+	job->prefer_direct = obj->u.event.prefer_direct;
 	obj->u.event.nr_reads++;
 	list_add_tail(&job->link, &obj->u.event.reads);
 	if (!event && !obj->u.event.skip_event)
