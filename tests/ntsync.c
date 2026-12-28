@@ -1365,6 +1365,8 @@ TEST(file_read)
 	ASSERT_EQ(-1, ioctl(file, NTSYNC_IOC_FILE_CONFIG, &cfg));
 	ASSERT_EQ(EINVAL, errno);
 	cfg.port = -1;
+	/* A short, unaligned read on tmpfs must still complete. */
+	cfg.flags = NTSYNC_FILE_PREFER_DIRECT;
 	ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_CONFIG, &cfg));
 	ASSERT_EQ(-1, ioctl(file, NTSYNC_IOC_FILE_CANCEL, &cancel));
 	EXPECT_EQ(EINVAL, errno);
@@ -1457,6 +1459,92 @@ TEST(file_read)
 	close(port);
 	close(other);
 	close(dev);
+}
+
+TEST(file_read_direct)
+{
+	struct ntsync_iocp_args create = {.version = NTSYNC_IOCP_VERSION};
+	struct ntsync_event_args manual = {.manual = 1};
+	struct ntsync_file_config cfg = {.flags = NTSYNC_FILE_PREFER_DIRECT};
+	struct ntsync_file_read args = {.event = -1, .value = 1};
+	struct ntsync_iocp_packet packet;
+	char path[] = "ntsync-read-XXXXXX";
+	size_t size = sysconf(_SC_PAGESIZE);
+	unsigned char resident;
+	int dev, file, flags, i;
+	__u64 iosb[2];
+	void *data, *map;
+
+	args.fd = mkstemp(path);
+	if (args.fd < 0)
+		SKIP(return, "need a writable local directory");
+	ASSERT_EQ(0, unlink(path));
+	flags = fcntl(args.fd, F_GETFL);
+	ASSERT_LE(0, flags);
+	ASSERT_EQ(0, posix_memalign(&data, size, size));
+	memset(data, 0x5a, size);
+	if (fcntl(args.fd, F_SETFL, flags | O_DIRECT) ||
+	    write(args.fd, data, size) != size || pread(args.fd, data, size, 0) != size)
+		SKIP(return, "filesystem does not support aligned direct I/O");
+
+	map = mmap(NULL, size, PROT_READ, MAP_SHARED, args.fd, 0);
+	ASSERT_NE(MAP_FAILED, map);
+	ASSERT_EQ(0, mincore(map, size, &resident));
+	if (resident & 1)
+		SKIP(return, "filesystem cached the reference direct read");
+
+	dev = open("/dev/ntsync", O_CLOEXEC | O_RDONLY);
+	ASSERT_LE(0, dev);
+	file = ioctl(dev, NTSYNC_IOC_CREATE_EVENT, &manual);
+	ASSERT_LE(0, file);
+	cfg.port = ioctl(dev, NTSYNC_IOC_CREATE_IOCP, &create);
+	ASSERT_LE(0, cfg.port);
+	ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_CONFIG, &cfg));
+	args.buffer = (uintptr_t)data;
+	args.iosb = (uintptr_t)iosb;
+	args.length = size;
+	/* Exercise explicit O_DIRECT and then only the per-read preference. */
+	for (i = 0; i < 2; i++) {
+		int mode = i ? flags : flags | O_DIRECT;
+
+		ASSERT_EQ(0, fcntl(args.fd, F_SETFL, mode));
+		memset(data, 0, size);
+		ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_READ, &args));
+		ASSERT_EQ(0, read_packet(cfg.port, &packet));
+		EXPECT_EQ(0, packet.status);
+		EXPECT_EQ(size, packet.information);
+		EXPECT_EQ(0x5a, *(char *)data);
+		EXPECT_EQ(mode, fcntl(args.fd, F_GETFL));
+		ASSERT_EQ(0, mincore(map, size, &resident));
+		EXPECT_EQ(0, resident & 1);
+	}
+
+	/* Host alignment constraints must not lose a queued read. */
+	args.offset = 1;
+	args.length = size - 1;
+	memset(data, 0, size);
+	ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_READ, &args));
+	ASSERT_EQ(0, read_packet(cfg.port, &packet));
+	EXPECT_EQ(0, packet.status);
+	EXPECT_EQ(size - 1, packet.information);
+	EXPECT_EQ(0x5a, *(char *)data);
+	EXPECT_EQ(0, ((char *)data)[size - 1]);
+	EXPECT_EQ(size, lseek(args.fd, 0, SEEK_CUR));
+
+	/* An explicit O_DIRECT descriptor retains its alignment errors. */
+	ASSERT_EQ(0, fcntl(args.fd, F_SETFL, flags | O_DIRECT));
+	if (pread(args.fd, data, size - 1, 1) == -1 && errno == EINVAL) {
+		ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_READ, &args));
+		ASSERT_EQ(0, read_packet(cfg.port, &packet));
+		EXPECT_EQ(0xc000000d, packet.status);
+		EXPECT_EQ(0, packet.information);
+	}
+	close(file);
+	close(cfg.port);
+	close(dev);
+	munmap(map, size);
+	close(args.fd);
+	free(data);
 }
 
 struct cancel_thread_args {
