@@ -98,6 +98,68 @@ Interface
   permanently signaled. Pending packets are discarded and the reported queue
   depth becomes zero.
 
+Buffered file reads
+-------------------
+
+The following optional ioctls operate on the manual-reset event that
+represents an open file. Existing version 1 ports also accept completions
+from these reads. Older modules return ``ENOTTY`` for the new commands.
+All handles referring to one open file must use the same file event.
+
+``NTSYNC_IOC_FILE_CONFIG``
+  Enable reads and set the current notification modes. Use ``port = -1``
+  and a zero key for an unassociated file. A subsequent call can bind an
+  IOCP from the same ntsync device and a 64-bit completion key. This
+  binding is permanent and applies to reads still outstanding when the
+  port is attached.
+
+  ``NTSYNC_FILE_SKIP_EVENT`` clears and suppresses the implicit file event.
+  An explicit user event remains independent. ``NTSYNC_FILE_DISABLE``
+  prevents new submissions, for example when a runtime handles a port in
+  userspace. Changing an existing binding or disabling submissions with
+  reads outstanding fails with ``EBUSY``.
+
+``NTSYNC_IOC_FILE_READ``
+  Submit a nonempty buffered read at an explicit 64-bit offset. The data
+  descriptor must support positioned reads. The driver accepts regular
+  files on local block filesystems and tmpfs. The caller retains the
+  fallback path for unsupported files, including direct I/O and FUSE.
+
+  Set ``event`` to an event descriptor on the same device, or to -1 to
+  wait on the file. A successful submission resets the selected event
+  unless the implicit event is suppressed. A nonzero ``value`` requests
+  an internal packet if the file has a port at completion. The driver
+  reserves space for the packet before accepting the read.
+
+  Zero means the driver owns the request, which may already have
+  completed. An error leaves the events untouched and queues no work.
+  At most 256 requests can be outstanding on one file event. A full
+  queue returns ``EAGAIN``. Each ntsync device allocates its own unbound
+  workqueue on demand and uses the kernel's default concurrency limit.
+
+  The runtime must keep the buffer and I/O status block at ``iosb``
+  writable until completion. ``NTSYNC_READ_IOSB32`` selects a 32-bit
+  information field at offset 4. Otherwise the field is 64 bits at
+  offset 8. The worker stores data and the byte count before publishing
+  the 32-bit NT status at offset 0. It then signals the selected event
+  and posts the packet, if requested, to the existing FIFO. Short reads
+  succeed. A zero-byte result reports ``STATUS_END_OF_FILE``.
+
+``NTSYNC_IOC_FILE_CANCEL``
+  Request cancellation of reads issued from the calling address space.
+  A nonzero ``iosb`` restricts the match to that request address.
+  ``NTSYNC_CANCEL_THREAD`` additionally restricts it to the calling
+  thread. By default the operation returns ``ENOENT`` when no new request
+  matched. Successful cancellation still requires waiting for completion.
+  A read in the filesystem may finish writing before it completes with
+  ``STATUS_CANCELLED`` and a zero byte count.
+
+  Combine ``NTSYNC_CANCEL_WAIT`` with ``NTSYNC_CANCEL_THREAD`` to wait for
+  all matching reads, including those already marked for cancellation or
+  finishing delivery. Success means that the worker has finished writing
+  the buffer and status and delivered the requested notifications. An
+  empty match also succeeds. Using the wait flag alone returns ``EINVAL``.
+
 Remaining work
 --------------
 

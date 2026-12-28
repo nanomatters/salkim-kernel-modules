@@ -8,23 +8,32 @@
 
 #include <linux/anon_inodes.h>
 #include <linux/atomic.h>
+#include <linux/completion.h>
+#include <linux/cred.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/hrtimer.h>
+#include <linux/kthread.h>
 #include <linux/ktime.h>
+#include <linux/magic.h>
+#include <linux/mm.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/overflow.h>
 #include <linux/sched.h>
+#include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/time_namespace.h>
+#include <linux/uio.h>
+#include <linux/workqueue.h>
 #include <uapi/linux/ntsync.h>
 
 #define NTSYNC_NAME	"ntsync"
 #define NTSYNC_IOCP_MAX_DEPTH	65536
+#define NTSYNC_MAX_FILE_READS	256
 
 enum ntsync_type {
 	NTSYNC_TYPE_SEM,
@@ -75,6 +84,12 @@ struct ntsync_obj {
 		struct {
 			bool manual;
 			bool signaled;
+			bool file_enabled;
+			bool skip_event;
+			struct ntsync_obj *port;
+			__u64 key;
+			struct list_head reads;
+			unsigned int nr_reads;
 		} event;
 		struct {
 			struct list_head queue;
@@ -141,6 +156,10 @@ struct ntsync_q {
 };
 
 struct ntsync_device {
+	/* Allocate a separate read queue on first use of each NT instance. */
+	struct mutex read_lock;
+	struct workqueue_struct *read_wq;
+
 	/*
 	 * Wait-all operations must atomically grab all objects, and be totally
 	 * ordered with respect to each other and wait-any operations.
@@ -681,53 +700,39 @@ static int ntsync_mutex_kill(struct ntsync_obj *mutex, void __user *argp)
 	return ret;
 }
 
-static int ntsync_event_set(struct ntsync_obj *event, void __user *argp, bool pulse)
+static void set_event_locked(struct ntsync_obj *event, bool all)
 {
-	struct ntsync_device *dev = event->dev;
-	__u32 prev_state;
-	bool all;
-
-	if (event->type != NTSYNC_TYPE_EVENT)
-		return -EINVAL;
-
-	all = ntsync_lock_obj(dev, event);
-
-	prev_state = event->u.event.signaled;
 	event->u.event.signaled = true;
 	if (all)
-		try_wake_all_obj(dev, event);
+		try_wake_all_obj(event->dev, event);
 	try_wake_any_event(event);
-	if (pulse)
-		event->u.event.signaled = false;
-
-	ntsync_unlock_obj(dev, event, all);
-
-	if (put_user(prev_state, (__u32 __user *)argp))
-		return -EFAULT;
-
-	return 0;
 }
 
-static int ntsync_event_reset(struct ntsync_obj *event, void __user *argp)
+static __u32 change_event(struct ntsync_obj *event, bool set, bool pulse)
 {
 	struct ntsync_device *dev = event->dev;
 	__u32 prev_state;
 	bool all;
 
-	if (event->type != NTSYNC_TYPE_EVENT)
-		return -EINVAL;
-
 	all = ntsync_lock_obj(dev, event);
-
 	prev_state = event->u.event.signaled;
-	event->u.event.signaled = false;
-
+	if (set)
+		set_event_locked(event, all);
+	if (!set || pulse)
+		event->u.event.signaled = false;
 	ntsync_unlock_obj(dev, event, all);
 
-	if (put_user(prev_state, (__u32 __user *)argp))
-		return -EFAULT;
+	return prev_state;
+}
 
-	return 0;
+static int ntsync_event_change(struct ntsync_obj *event, void __user *argp, bool set, bool pulse)
+{
+	__u32 prev_state;
+
+	if (event->type != NTSYNC_TYPE_EVENT)
+		return -EINVAL;
+	prev_state = change_event(event, set, pulse);
+	return put_user(prev_state, (__u32 __user *)argp);
 }
 
 static int ntsync_sem_read(struct ntsync_obj *sem, void __user *argp)
@@ -798,28 +803,13 @@ static int ntsync_event_read(struct ntsync_obj *event, void __user *argp)
 	return 0;
 }
 
-static int ntsync_iocp_post(struct ntsync_obj *iocp, void __user *argp,
-			    bool internal)
+/* Takes ownership of entry, including on failure. */
+static int post_iocp_entry(struct ntsync_obj *iocp, struct ntsync_iocp_entry *entry,
+			   bool internal)
 {
-	struct ntsync_iocp_entry *entry;
 	struct ntsync_device *dev = iocp->dev;
 	bool all;
 	int ret = 0;
-
-	if (iocp->type != NTSYNC_TYPE_IOCP)
-		return -EINVAL;
-
-	entry = kmalloc_obj(*entry, GFP_KERNEL_ACCOUNT);
-	if (!entry)
-		return -ENOMEM;
-	if (copy_from_user(&entry->packet, argp, sizeof(entry->packet))) {
-		kfree(entry);
-		return -EFAULT;
-	}
-	if (entry->packet.pad) {
-		kfree(entry);
-		return -EINVAL;
-	}
 
 	all = ntsync_lock_obj(dev, iocp);
 	if (iocp->u.iocp.shutdown) {
@@ -839,6 +829,29 @@ static int ntsync_iocp_post(struct ntsync_obj *iocp, void __user *argp,
 	if (ret)
 		kfree(entry);
 	return ret;
+}
+
+static int ntsync_iocp_post(struct ntsync_obj *iocp, void __user *argp,
+			    bool internal)
+{
+	struct ntsync_iocp_entry *entry;
+
+	if (iocp->type != NTSYNC_TYPE_IOCP)
+		return -EINVAL;
+
+	entry = kmalloc_obj(*entry, GFP_KERNEL_ACCOUNT);
+	if (!entry)
+		return -ENOMEM;
+	if (copy_from_user(&entry->packet, argp, sizeof(entry->packet))) {
+		kfree(entry);
+		return -EFAULT;
+	}
+	if (entry->packet.pad) {
+		kfree(entry);
+		return -EINVAL;
+	}
+
+	return post_iocp_entry(iocp, entry, internal);
 }
 
 static int ntsync_iocp_remove_packets(struct ntsync_obj *iocp,
@@ -1027,6 +1040,8 @@ static void ntsync_free_obj(struct ntsync_obj *obj)
 			kfree(entry);
 		}
 	}
+	if (obj->type == NTSYNC_TYPE_EVENT && obj->u.event.port)
+		fput(obj->u.event.port->file);
 	fput(obj->dev->file);
 	kfree(obj);
 }
@@ -1039,6 +1054,10 @@ static int ntsync_obj_release(struct inode *inode, struct file *file)
 
 static int ntsync_iocp_remove_batch(struct ntsync_obj *iocp,
 				     void __user *argp);
+
+static int ntsync_file_config(struct ntsync_obj *obj, void __user *argp);
+static int ntsync_file_read(struct ntsync_obj *obj, void __user *argp);
+static int ntsync_file_cancel(struct ntsync_obj *obj, void __user *argp);
 
 static long ntsync_obj_ioctl(struct file *file, unsigned int cmd,
 			     unsigned long parm)
@@ -1058,13 +1077,19 @@ static long ntsync_obj_ioctl(struct file *file, unsigned int cmd,
 	case NTSYNC_IOC_MUTEX_READ:
 		return ntsync_mutex_read(obj, argp);
 	case NTSYNC_IOC_EVENT_SET:
-		return ntsync_event_set(obj, argp, false);
+		return ntsync_event_change(obj, argp, true, false);
 	case NTSYNC_IOC_EVENT_RESET:
-		return ntsync_event_reset(obj, argp);
+		return ntsync_event_change(obj, argp, false, false);
 	case NTSYNC_IOC_EVENT_PULSE:
-		return ntsync_event_set(obj, argp, true);
+		return ntsync_event_change(obj, argp, true, true);
 	case NTSYNC_IOC_EVENT_READ:
 		return ntsync_event_read(obj, argp);
+	case NTSYNC_IOC_FILE_CONFIG:
+		return ntsync_file_config(obj, argp);
+	case NTSYNC_IOC_FILE_READ:
+		return ntsync_file_read(obj, argp);
+	case NTSYNC_IOC_FILE_CANCEL:
+		return ntsync_file_cancel(obj, argp);
 	case NTSYNC_IOC_IOCP_POST:
 		return ntsync_iocp_post(obj, argp, false);
 	case NTSYNC_IOC_IOCP_POST_INTERNAL:
@@ -1186,6 +1211,7 @@ static int ntsync_create_event(struct ntsync_device *dev, void __user *argp)
 	event = ntsync_alloc_obj(dev, NTSYNC_TYPE_EVENT);
 	if (!event)
 		return -ENOMEM;
+	INIT_LIST_HEAD(&event->u.event.reads);
 	event->u.event.manual = args.manual;
 	event->u.event.signaled = args.signaled;
 	fd = ntsync_obj_get_fd(event);
@@ -1247,6 +1273,378 @@ static struct ntsync_obj *get_obj(struct ntsync_device *dev, int fd)
 static void put_obj(struct ntsync_obj *obj)
 {
 	fput(obj->file);
+}
+
+/*
+ * The file's manual-reset event is shared by all duplicated handles. The
+ * server configures it once and can attach a port later. The event holds
+ * only the port, never the issuer's data file or address space.
+ */
+static int ntsync_file_config(struct ntsync_obj *obj, void __user *argp)
+{
+	struct ntsync_obj *port = NULL;
+	struct ntsync_file_config args;
+	bool all;
+	int ret = 0;
+
+	if (obj->type != NTSYNC_TYPE_EVENT || !obj->u.event.manual)
+		return -EINVAL;
+	if (copy_from_user(&args, argp, sizeof(args)))
+		return -EFAULT;
+	if (args.flags & ~(NTSYNC_FILE_SKIP_EVENT | NTSYNC_FILE_DISABLE) ||
+	    args.port < -1 || (args.port == -1 && args.key))
+		return -EINVAL;
+
+	if (args.port >= 0) {
+		port = get_obj(obj->dev, args.port);
+		if (!port)
+			return -EBADF;
+		if (port->type != NTSYNC_TYPE_IOCP) {
+			put_obj(port);
+			return -EINVAL;
+		}
+	}
+
+	all = ntsync_lock_obj(obj->dev, obj);
+	if ((obj->u.event.port && (port != obj->u.event.port || args.key != obj->u.event.key)) ||
+	    (obj->u.event.nr_reads && (args.flags & NTSYNC_FILE_DISABLE))) {
+		ret = -EBUSY;
+	} else {
+		obj->u.event.file_enabled = !(args.flags & NTSYNC_FILE_DISABLE);
+		obj->u.event.skip_event = args.flags & NTSYNC_FILE_SKIP_EVENT;
+		if (obj->u.event.skip_event)
+			obj->u.event.signaled = false;
+		if (!obj->u.event.port && port) {
+			obj->u.event.key = args.key;
+			obj->u.event.port = port;
+			port = NULL;
+		}
+	}
+	ntsync_unlock_obj(obj->dev, obj, all);
+	if (port)
+		put_obj(port);
+	return ret;
+}
+
+struct ntsync_read_drain {
+	struct completion done;
+	unsigned int pending;
+};
+
+struct ntsync_read_job {
+	struct work_struct work;
+	struct list_head link;
+	struct ntsync_file_read args;
+	struct ntsync_obj *file_event;
+	struct ntsync_obj *event;
+	struct ntsync_iocp_entry *entry;
+	struct file *file;
+	struct mm_struct *mm;
+	const struct cred *cred;
+	struct pid *owner;
+	struct ntsync_read_drain *drain;
+	bool canceled;
+	bool finishing;
+};
+
+#define NT_STATUS_CANCELLED		0xc0000120
+#define NT_STATUS_ACCESS_VIOLATION	0xc0000005
+
+static __u32 read_status(ssize_t ret)
+{
+	if (ret > 0)
+		return 0;
+	switch (ret) {
+	case 0:		return 0xc0000011; /* STATUS_END_OF_FILE */
+	case -EFAULT:	return NT_STATUS_ACCESS_VIOLATION;
+	case -EIO:	return 0xc00000a3; /* STATUS_DEVICE_NOT_READY */
+	case -ENXIO:	return 0xc000000e; /* STATUS_NO_SUCH_DEVICE */
+	case -EAGAIN:	return 0xc0000043; /* STATUS_SHARING_VIOLATION */
+	case -EINVAL:
+	case -EOVERFLOW: return 0xc000000d; /* STATUS_INVALID_PARAMETER */
+	case -ENOMEM:	return 0xc0000017; /* STATUS_NO_MEMORY */
+	case -EACCES:
+	case -EPERM:	return 0xc0000022; /* STATUS_ACCESS_DENIED */
+	case -ENOSPC:	return 0xc000007f; /* STATUS_DISK_FULL */
+	case -ECANCELED: return NT_STATUS_CANCELLED;
+	default:	return 0xc0000185; /* STATUS_IO_DEVICE_ERROR */
+	}
+}
+
+static bool store_read_result(const struct ntsync_file_read *args, __u32 status, __u32 bytes)
+{
+	void __user *iosb = u64_to_user_ptr(args->iosb);
+
+	if (args->flags & NTSYNC_READ_IOSB32) {
+		if (put_user(bytes, (__u32 __user *)iosb + 1))
+			return false;
+	} else if (put_user(bytes, (__u64 __user *)iosb + 1)) {
+		return false;
+	}
+	/* Publish the byte count and data before GetOverlappedResult() sees Status. */
+	smp_wmb();
+	return !put_user(status, (__u32 __user *)iosb);
+}
+
+static void ntsync_read_work(struct work_struct *work)
+{
+	struct ntsync_read_job *job = container_of(work, struct ntsync_read_job, work);
+	struct ntsync_obj *obj = job->file_event, *port;
+	struct ntsync_file_read *args = &job->args;
+	struct mm_struct *mm = job->mm;
+	const struct cred *old = NULL;
+	bool all, live;
+	__u32 status, bytes;
+	ssize_t ret = -ECANCELED;
+
+	live = mmget_not_zero(mm);
+	if (live) {
+		old = override_creds(job->cred);
+		kthread_use_mm(mm);
+		if (!READ_ONCE(job->canceled)) {
+			loff_t pos = args->offset;
+			struct iov_iter iter;
+
+			iov_iter_ubuf(&iter, ITER_DEST, u64_to_user_ptr(args->buffer),
+				      args->length);
+			ret = vfs_iter_read(job->file, &iter, &pos, 0);
+		}
+	}
+
+	/*
+	 * Cancel can only change the result before this point. Never expose
+	 * a reusable buffer while the VFS can still write to it.
+	 */
+	all = ntsync_lock_obj(obj->dev, obj);
+	job->finishing = true;
+	if (job->canceled)
+		ret = -ECANCELED;
+	ntsync_unlock_obj(obj->dev, obj, all);
+
+	status = read_status(ret);
+	bytes = ret > 0 ? ret : 0;
+	if (live) {
+		if (!store_read_result(args, status, bytes)) {
+			status = NT_STATUS_ACCESS_VIOLATION;
+			bytes = 0;
+		}
+		kthread_unuse_mm(mm);
+		revert_creds(old);
+		mmput_async(mm);
+	}
+	put_cred(job->cred);
+	fput(job->file);
+
+	/* Serialize delivery with late port association and notification modes. */
+	all = ntsync_lock_obj(obj->dev, obj);
+	port = obj->u.event.port;
+	if (!job->event && !obj->u.event.skip_event)
+		set_event_locked(obj, all);
+	ntsync_unlock_obj(obj->dev, obj, all);
+
+	if (job->event) {
+		change_event(job->event, true, false);
+		put_obj(job->event);
+	}
+	if (port && job->entry) {
+		job->entry->packet.key = obj->u.event.key;
+		job->entry->packet.value = args->value;
+		job->entry->packet.status = status;
+		job->entry->packet.information = bytes;
+		post_iocp_entry(port, job->entry, true);
+	} else {
+		kfree(job->entry);
+	}
+
+	/* Keep the job visible until the result and all notifications have
+	 * been delivered, even when cancellation can no longer change it.
+	 */
+	all = ntsync_lock_obj(obj->dev, obj);
+	list_del(&job->link);
+	obj->u.event.nr_reads--;
+	if (job->drain && !--job->drain->pending)
+		complete(&job->drain->done);
+	ntsync_unlock_obj(obj->dev, obj, all);
+
+	mmdrop(mm);
+	put_pid(job->owner);
+	put_obj(obj);
+	kfree(job);
+}
+
+static bool ensure_read_queue(struct ntsync_device *dev)
+{
+	/* Pair with publication below. The device outlives every read. */
+	if (smp_load_acquire(&dev->read_wq))
+		return true;
+
+	guard(mutex)(&dev->read_lock);
+	if (!dev->read_wq)
+		/* Publish a fully initialized queue to concurrent submitters. */
+		smp_store_release(&dev->read_wq, alloc_workqueue("ntsync-read", WQ_UNBOUND, 0));
+	return !!dev->read_wq;
+}
+
+static int ntsync_file_read(struct ntsync_obj *obj, void __user *argp)
+{
+	struct ntsync_file_read args;
+	struct ntsync_read_job *job;
+	struct ntsync_obj *event = NULL;
+	struct file *file;
+	struct inode *inode;
+	bool all;
+	int ret;
+
+	if (obj->type != NTSYNC_TYPE_EVENT || !obj->u.event.manual)
+		return -EINVAL;
+	if (copy_from_user(&args, argp, sizeof(args)))
+		return -EFAULT;
+	if (args.flags & ~NTSYNC_READ_IOSB32 || !args.length || args.length > MAX_RW_COUNT ||
+	    args.offset > S64_MAX - args.length || args.event < -1)
+		return -EINVAL;
+	if (!current->mm || !args.buffer || !args.iosb ||
+	    !access_ok(u64_to_user_ptr(args.buffer), args.length) ||
+	    !access_ok(u64_to_user_ptr(args.iosb), args.flags & NTSYNC_READ_IOSB32 ? 8 : 16))
+		return -EFAULT;
+
+	file = fget(args.fd);
+	if (!file)
+		return -EBADF;
+	inode = file_inode(file);
+	ret = -EOPNOTSUPP;
+	/*
+	 * Only buffered, positioned reads of regular storage files. Keep
+	 * devices, procfs, FUSE, network and direct I/O on the caller's path.
+	 */
+	if (!S_ISREG(inode->i_mode) || !(file->f_mode & FMODE_PREAD) ||
+	    !(file->f_mode & FMODE_READ) || !(file->f_mode & FMODE_CAN_READ) ||
+	    !file->f_op->read_iter || (file->f_flags & O_DIRECT) ||
+	    inode->i_sb->s_magic == FUSE_SUPER_MAGIC ||
+	    (!(inode->i_sb->s_type->fs_flags & FS_REQUIRES_DEV) &&
+	     inode->i_sb->s_magic != TMPFS_MAGIC))
+		goto out_file;
+
+	if (args.event >= 0) {
+		ret = -EBADF;
+		event = get_obj(obj->dev, args.event);
+		if (!event)
+			goto out_file;
+		ret = -EINVAL;
+		if (event->type != NTSYNC_TYPE_EVENT || event == obj)
+			goto out_event;
+	}
+
+	ret = -ENOMEM;
+	if (!ensure_read_queue(obj->dev))
+		goto out_event;
+	job = kzalloc_obj(*job, GFP_KERNEL_ACCOUNT);
+	if (!job)
+		goto out_event;
+	/*
+	 * A port may be attached while a read is in flight. Reserve the
+	 * packet before accepting, even for a currently unassociated file.
+	 */
+	if (args.value) {
+		job->entry = kzalloc_obj(*job->entry, GFP_KERNEL_ACCOUNT);
+		if (!job->entry)
+			goto out_job;
+	}
+	job->file = file;
+	job->event = event;
+	job->file_event = obj;
+	job->args = args;
+	job->mm = current->mm;
+	job->owner = task_pid(current);
+	INIT_WORK(&job->work, ntsync_read_work);
+
+	all = ntsync_lock_obj(obj->dev, obj);
+	if (!obj->u.event.file_enabled || obj->u.event.nr_reads >= NTSYNC_MAX_FILE_READS) {
+		ret = obj->u.event.file_enabled ? -EAGAIN : -EOPNOTSUPP;
+		ntsync_unlock_obj(obj->dev, obj, all);
+		kfree(job->entry);
+		goto out_job;
+	}
+	obj->u.event.nr_reads++;
+	list_add_tail(&job->link, &obj->u.event.reads);
+	if (!event && !obj->u.event.skip_event)
+		obj->u.event.signaled = false;
+	ntsync_unlock_obj(obj->dev, obj, all);
+
+	get_file(obj->file);
+	get_pid(job->owner);
+	mmgrab(job->mm);
+	job->cred = get_current_cred();
+	if (event)
+		change_event(event, false, false);
+	queue_work(obj->dev->read_wq, &job->work);
+	return 0;
+
+out_job:
+	kfree(job);
+out_event:
+	if (event)
+		put_obj(event);
+out_file:
+	fput(file);
+	return ret;
+}
+
+static int ntsync_file_cancel(struct ntsync_obj *obj, void __user *argp)
+{
+	struct ntsync_file_cancel args;
+	struct ntsync_read_drain drain;
+	struct ntsync_read_job *job;
+	bool all, wait, matched = false;
+	int ret = -ENOENT;
+
+	if (obj->type != NTSYNC_TYPE_EVENT || !obj->u.event.manual)
+		return -EINVAL;
+	if (copy_from_user(&args, argp, sizeof(args)))
+		return -EFAULT;
+	if (args.flags & ~(NTSYNC_CANCEL_THREAD | NTSYNC_CANCEL_WAIT) || args.pad)
+		return -EINVAL;
+
+	wait = args.flags & NTSYNC_CANCEL_WAIT;
+	if (wait) {
+		if (!(args.flags & NTSYNC_CANCEL_THREAD))
+			return -EINVAL;
+		init_completion(&drain.done);
+		drain.pending = 0;
+	}
+
+	all = ntsync_lock_obj(obj->dev, obj);
+	list_for_each_entry(job, &obj->u.event.reads, link) {
+		if (job->mm != current->mm ||
+		    ((args.flags & NTSYNC_CANCEL_THREAD) && job->owner != task_pid(current)) ||
+		    (args.iosb && args.iosb != job->args.iosb))
+			continue;
+
+		/* Only the issuing thread can wait, so a job has at most one
+		 * waiter. Include reads already canceled by another caller.
+		 */
+		if (wait) {
+			job->drain = &drain;
+			drain.pending++;
+			matched = true;
+		}
+		if (job->canceled || job->finishing)
+			continue;
+		WRITE_ONCE(job->canceled, true);
+		ret = 0;
+	}
+	ntsync_unlock_obj(obj->dev, obj, all);
+	if (!wait)
+		return ret;
+	if (!matched || !wait_for_completion_killable(&drain.done))
+		return 0;
+
+	/* Remove every remaining reference to the stack before returning. */
+	all = ntsync_lock_obj(obj->dev, obj);
+	list_for_each_entry(job, &obj->u.event.reads, link)
+		if (job->drain == &drain)
+			job->drain = NULL;
+	ntsync_unlock_obj(obj->dev, obj, all);
+	return -EINTR;
 }
 
 static int ntsync_schedule(const struct ntsync_q *q, const struct ntsync_wait_args *args)
@@ -1727,6 +2125,7 @@ static int ntsync_char_open(struct inode *inode, struct file *file)
 		return -ENOMEM;
 
 	mutex_init(&dev->wait_all_lock);
+	mutex_init(&dev->read_lock);
 
 	file->private_data = dev;
 	dev->file = file;
@@ -1737,6 +2136,8 @@ static int ntsync_char_release(struct inode *inode, struct file *file)
 {
 	struct ntsync_device *dev = file->private_data;
 
+	if (dev->read_wq)
+		destroy_workqueue(dev->read_wq);
 	kfree(dev);
 
 	return 0;

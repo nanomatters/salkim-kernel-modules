@@ -48,6 +48,20 @@ generation based removal abandonment, terminal cancellation, depth queries,
 and generic ntsync wait integration. See `Documentation/iocp.rst` for its
 semantics and remaining work.
 
+### Experimental overlapped reads
+
+The same `ntsync-iocp-dkms` package can now submit buffered file reads
+and signal an event or post to the file's existing completion port.
+Use a matching Wine build with `WINE_NTSYNC_ASYNC_READ=1 %command%` in
+Steam. With the option unset, Wine uses its normal read path. No second
+module or userspace completion service is required.
+
+Wine keeps synchronous requests, APC callbacks, unbuffered I/O and
+unsupported descriptors on the existing path. It can complete small
+event-only cache hits inline. To verify the driver is accepting reads,
+look for `inproc_read_file` with `WINEDEBUG=+sync`. Disable tracing
+when measuring timing.
+
 ## Arch Linux and CachyOS packages
 
 Install the headers for every kernel that should build the module. For the
@@ -67,7 +81,7 @@ makepkg -s
 
 This produces two packages:
 
-- `ntsync-iocp-dkms`: ntsync with IOCP support, without AMDGPU.
+- `ntsync-iocp-dkms`: ntsync with IOCP and optional asynchronous file reads.
 - `amdgpu-salkim-dkms`: the modified AMDGPU driver, without ntsync.
 
 Install either generated package by passing its filename to `sudo pacman -U`.

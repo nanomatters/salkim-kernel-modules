@@ -24,7 +24,7 @@ pkgver() {
 }
 
 package_ntsync-iocp-dkms() {
-  pkgdesc='Salkim ntsync kernel module with IOCP support'
+  pkgdesc='Salkim ntsync kernel module with IOCP and asynchronous file reads'
   provides=(NTSYNC-MODULE)
 
   local dkms_source="$pkgdir/usr/src/ntsync-iocp-$pkgver"
