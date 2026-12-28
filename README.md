@@ -52,15 +52,25 @@ semantics and remaining work.
 
 The same `ntsync-iocp-dkms` package can now submit buffered file reads
 and signal an event or post to the file's existing completion port.
-Use a matching Wine build with `WINE_NTSYNC_ASYNC_READ=1 %command%` in
-Steam. With the option unset, Wine uses its normal read path. No second
-module or userspace completion service is required.
+A matching Wine build checks for read submission and thread-scoped
+cancellation at process startup. When both are available, ntsync takes
+precedence over `WINE_SIMULATE_ASYNC_READ` and automatic game workarounds.
+No launch option is needed.
 
-Wine keeps synchronous requests, APC callbacks, unbuffered I/O and
-unsupported descriptors on the existing path. It can complete small
-event-only cache hits inline. To verify the driver is accepting reads,
-look for `inproc_read_file` with `WINEDEBUG=+sync`. Disable tracing
-when measuring timing.
+`CancelIo` waits for the issuing thread's reads on the file to finish,
+including reads already marked for cancellation by `CancelIoEx`.
+`CancelIoEx` returns without waiting for completion.
+
+Wine keeps its previous read selection with older modules, including
+those that can submit reads but cannot wait for cancellation. Set
+`WINE_NTSYNC_ASYNC_READ=0` to restore that selection for comparison
+on a supported module.
+
+Wine queues eligible reads of every size directly to ntsync, including
+reads served from the page cache. Synchronous requests, APC callbacks,
+unbuffered I/O and unsupported descriptors keep their previous paths.
+To verify that the driver accepts reads, look for `inproc_read_file`
+with `WINEDEBUG=+sync`. Disable tracing when measuring timing.
 
 ## Arch Linux and CachyOS packages
 
