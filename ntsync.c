@@ -368,16 +368,36 @@ static void wake_any_waiter(struct ntsync_q_entry *entry)
 
 	if (task != current)
 		wake_up_process(task);
+
+	/*
+	 * Publish the result even if the waiter has not gone to sleep yet.
+	 * The waiter can free the wait request as soon as it sees the unlink.
+	 */
+	list_del_init_careful(&entry->node);
+}
+
+/* Also used for the alert entry of wait-all and completion port waits. */
+static void unqueue_any_waiter(struct ntsync_device *dev, struct ntsync_q_entry *entry)
+{
+	struct ntsync_obj *obj = entry->obj;
+	bool all;
+
+	if (list_empty_careful(&entry->node))
+		return;
+
+	all = ntsync_lock_obj(dev, obj);
+	list_del_init(&entry->node);
+	ntsync_unlock_obj(dev, obj, all);
 }
 
 static void try_wake_any_sem(struct ntsync_obj *sem)
 {
-	struct ntsync_q_entry *entry;
+	struct ntsync_q_entry *entry, *next;
 
 	ntsync_assert_held(sem);
 	lockdep_assert(sem->type == NTSYNC_TYPE_SEM);
 
-	list_for_each_entry(entry, &sem->any_waiters, node) {
+	list_for_each_entry_safe(entry, next, &sem->any_waiters, node) {
 		struct ntsync_q *q = entry->q;
 		int signaled = -1;
 
@@ -393,12 +413,12 @@ static void try_wake_any_sem(struct ntsync_obj *sem)
 
 static void try_wake_any_mutex(struct ntsync_obj *mutex)
 {
-	struct ntsync_q_entry *entry;
+	struct ntsync_q_entry *entry, *next;
 
 	ntsync_assert_held(mutex);
 	lockdep_assert(mutex->type == NTSYNC_TYPE_MUTEX);
 
-	list_for_each_entry(entry, &mutex->any_waiters, node) {
+	list_for_each_entry_safe(entry, next, &mutex->any_waiters, node) {
 		struct ntsync_q *q = entry->q;
 		int signaled = -1;
 
@@ -420,12 +440,12 @@ static void try_wake_any_mutex(struct ntsync_obj *mutex)
 
 static void try_wake_any_event(struct ntsync_obj *event)
 {
-	struct ntsync_q_entry *entry;
+	struct ntsync_q_entry *entry, *next;
 
 	ntsync_assert_held(event);
 	lockdep_assert(event->type == NTSYNC_TYPE_EVENT);
 
-	list_for_each_entry(entry, &event->any_waiters, node) {
+	list_for_each_entry_safe(entry, next, &event->any_waiters, node) {
 		struct ntsync_q *q = entry->q;
 		int signaled = -1;
 
@@ -442,12 +462,12 @@ static void try_wake_any_event(struct ntsync_obj *event)
 
 static void try_wake_any_iocp(struct ntsync_obj *iocp)
 {
-	struct ntsync_q_entry *entry;
+	struct ntsync_q_entry *entry, *next;
 
 	ntsync_assert_held(iocp);
 	lockdep_assert(iocp->type == NTSYNC_TYPE_IOCP);
 
-	list_for_each_entry(entry, &iocp->any_waiters, node) {
+	list_for_each_entry_safe(entry, next, &iocp->any_waiters, node) {
 		struct ntsync_q *q = entry->q;
 		int signaled = -1;
 
@@ -1781,12 +1801,8 @@ static int ntsync_iocp_wait(struct ntsync_obj *iocp,
 	*packet = q->iocp_entry;
 	ntsync_unlock_obj(dev, iocp, all);
 
-	if (alert) {
-		all = ntsync_lock_obj(dev, alert);
-		if (!list_empty(&q->entries[1].node))
-			list_del_init(&q->entries[1].node);
-		ntsync_unlock_obj(dev, alert, all);
-	}
+	if (alert)
+		unqueue_any_waiter(dev, &q->entries[1]);
 
 	/* An alert can still win until both waiters have been unqueued. */
 	signaled = atomic_read(&q->signaled);
@@ -2009,8 +2025,6 @@ static int ntsync_wait_any(struct ntsync_device *dev, void __user *argp)
 		list_add_tail(&entry->node, &obj->any_waiters);
 		try_wake_any_obj(obj);
 		signaled = atomic_read(&q->signaled);
-		if (signaled != -1)
-			list_del(&entry->node);
 		ntsync_unlock_obj(dev, obj, all);
 
 		if (signaled != -1) {
@@ -2027,13 +2041,9 @@ static int ntsync_wait_any(struct ntsync_device *dev, void __user *argp)
 
 	for (i = 0; i < total_count; i++) {
 		struct ntsync_q_entry *entry = &q->entries[i];
-		struct ntsync_obj *obj = entry->obj;
-		bool all = ntsync_lock_obj(dev, obj);
 
-		list_del(&entry->node);
-		ntsync_unlock_obj(dev, obj, all);
-
-		put_obj(obj);
+		unqueue_any_waiter(dev, entry);
+		put_obj(entry->obj);
 	}
 
 	signaled = atomic_read(&q->signaled);
@@ -2143,14 +2153,9 @@ static int ntsync_wait_all(struct ntsync_device *dev, void __user *argp)
 
 	if (args.alert) {
 		struct ntsync_q_entry *entry = &q->entries[args.count];
-		struct ntsync_obj *obj = entry->obj;
-		bool all;
 
-		all = ntsync_lock_obj(dev, obj);
-		list_del(&entry->node);
-		ntsync_unlock_obj(dev, obj, all);
-
-		put_obj(obj);
+		unqueue_any_waiter(dev, entry);
+		put_obj(entry->obj);
 	}
 
 	signaled = atomic_read(&q->signaled);

@@ -3177,6 +3177,53 @@ TEST(wake_any)
 	close(fd);
 }
 
+TEST(wake_any_batch)
+{
+	struct ntsync_event_args event_args = {.manual = 1};
+	struct ntsync_sem_args sem_args = {.max = 1};
+	struct ntsync_wait_args waits[4] = {0};
+	struct wait_args args[4];
+	pthread_t threads[4];
+	int fd, event[2], sem, i;
+	__u32 signaled;
+
+	fd = open("/dev/ntsync", O_CLOEXEC | O_RDONLY);
+	ASSERT_LE(0, fd);
+	event[0] = ioctl(fd, NTSYNC_IOC_CREATE_EVENT, &event_args);
+	ASSERT_LE(0, event[0]);
+	event[1] = event[0];
+	sem = ioctl(fd, NTSYNC_IOC_CREATE_SEM, &sem_args);
+	ASSERT_LE(0, sem);
+
+	/* The same queue holds ordinary, duplicate and alert entries. */
+	for (i = 0; i < 4; i++) {
+		waits[i].timeout = get_abs_timeout(2000);
+		waits[i].owner = i + 1;
+		waits[i].objs = i < 2 ? (uintptr_t)event : (uintptr_t)&sem;
+		waits[i].count = i == 1 ? 2 : 1;
+		waits[i].alert = i < 2 ? 0 : event[0];
+		waits[i].index = 0xdeadbeef;
+		args[i].fd = fd;
+		args[i].request = i == 3 ? NTSYNC_IOC_WAIT_ALL : NTSYNC_IOC_WAIT_ANY;
+		args[i].args = &waits[i];
+		ASSERT_EQ(0, pthread_create(&threads[i], NULL, wait_thread, &args[i]));
+	}
+
+	ASSERT_EQ(ETIMEDOUT, wait_for_thread(threads[0], 50));
+	ASSERT_EQ(0, ioctl(event[0], NTSYNC_IOC_EVENT_SET, &signaled));
+	for (i = 0; i < 4; i++) {
+		ASSERT_EQ(0, wait_for_thread(threads[i], 1000));
+		EXPECT_EQ(0, args[i].ret);
+		EXPECT_EQ(i < 2 ? 0 : 1, waits[i].index);
+	}
+
+	check_event_state(event[0], 1, 1);
+	check_sem_state(sem, 0, 1);
+	close(sem);
+	close(event[0]);
+	close(fd);
+}
+
 TEST(wake_all)
 {
 	struct ntsync_event_args manual_event_args = {0};
