@@ -24,6 +24,7 @@
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
+#include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/time_namespace.h>
@@ -34,6 +35,7 @@
 #define NTSYNC_NAME	"ntsync"
 #define NTSYNC_IOCP_MAX_DEPTH	65536
 #define NTSYNC_MAX_FILE_READS	256
+#define NTSYNC_SEM_WAKE_BATCH	32
 
 enum ntsync_type {
 	NTSYNC_TYPE_SEM,
@@ -390,9 +392,10 @@ static void unqueue_any_waiter(struct ntsync_device *dev, struct ntsync_q_entry 
 	ntsync_unlock_obj(dev, obj, all);
 }
 
-static void try_wake_any_sem(struct ntsync_obj *sem)
+static unsigned int try_wake_any_sem(struct ntsync_obj *sem, struct task_struct **tasks)
 {
 	struct ntsync_q_entry *entry, *next;
+	unsigned int count = 0;
 
 	ntsync_assert_held(sem);
 	lockdep_assert(sem->type == NTSYNC_TYPE_SEM);
@@ -406,9 +409,20 @@ static void try_wake_any_sem(struct ntsync_obj *sem)
 
 		if (atomic_try_cmpxchg(&q->signaled, &signaled, entry->index)) {
 			sem->u.sem.count--;
-			wake_any_waiter(entry);
+
+			/*
+			 * Defer at most the last batch, keeping wakeups in queue
+			 * order. Only the task reference survives the unlink.
+			 */
+			if (tasks && sem->u.sem.count < NTSYNC_SEM_WAKE_BATCH) {
+				tasks[count++] = get_task_struct(q->task);
+				list_del_init_careful(&entry->node);
+			} else {
+				wake_any_waiter(entry);
+			}
 		}
 	}
+	return count;
 }
 
 static void try_wake_any_mutex(struct ntsync_obj *mutex)
@@ -602,6 +616,8 @@ static int release_sem_state(struct ntsync_obj *sem, __u32 count)
 static int ntsync_sem_release(struct ntsync_obj *sem, void __user *argp)
 {
 	struct ntsync_device *dev = sem->dev;
+	struct task_struct *tasks[NTSYNC_SEM_WAKE_BATCH];
+	unsigned int count = 0, i;
 	__u32 __user *user_args = argp;
 	__u32 prev_count;
 	__u32 args;
@@ -621,10 +637,21 @@ static int ntsync_sem_release(struct ntsync_obj *sem, void __user *argp)
 	if (!ret) {
 		if (all)
 			try_wake_all_obj(dev, sem);
-		try_wake_any_sem(sem);
+		count = try_wake_any_sem(sem, all || IS_ENABLED(CONFIG_PREEMPT_RT) ? NULL : tasks);
 	}
 
-	ntsync_unlock_obj(dev, sem, all);
+	if (count) {
+		/* Avoid a scheduling gap between dropping the lock and waking. */
+		preempt_disable();
+		ntsync_unlock_obj(dev, sem, false);
+		for (i = 0; i < count; i++) {
+			wake_up_process(tasks[i]);
+			put_task_struct(tasks[i]);
+		}
+		preempt_enable();
+	} else {
+		ntsync_unlock_obj(dev, sem, all);
+	}
 
 	if (!ret && put_user(prev_count, user_args))
 		ret = -EFAULT;
@@ -1955,7 +1982,7 @@ static void try_wake_any_obj(struct ntsync_obj *obj)
 {
 	switch (obj->type) {
 	case NTSYNC_TYPE_SEM:
-		try_wake_any_sem(obj);
+		try_wake_any_sem(obj, NULL);
 		break;
 	case NTSYNC_TYPE_MUTEX:
 		try_wake_any_mutex(obj);
