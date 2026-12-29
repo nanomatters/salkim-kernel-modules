@@ -3344,6 +3344,11 @@ TEST(alert_any)
 	ret = ioctl(event, NTSYNC_IOC_EVENT_SET, &signaled);
 	EXPECT_EQ(0, ret);
 
+	/* A single unsignaled object must still check its alert. */
+	ret = wait_any_alert(fd, 1, objs, 123, event, &index);
+	EXPECT_EQ(0, ret);
+	EXPECT_EQ(1, index);
+
 	ret = wait_any_alert(fd, 2, objs, 123, event, &index);
 	EXPECT_EQ(0, ret);
 	EXPECT_EQ(1, index);
@@ -3404,6 +3409,17 @@ TEST(alert_any)
 	ret = wait_any_alert(fd, 2, objs, 123, event, &index);
 	EXPECT_EQ(-1, ret);
 	EXPECT_EQ(ETIMEDOUT, errno);
+
+	/* A ready object takes precedence and leaves the alert signaled. */
+	count = 1;
+	ASSERT_EQ(0, release_sem(objs[0], &count));
+	ASSERT_EQ(0, ioctl(event, NTSYNC_IOC_EVENT_SET, &signaled));
+	ASSERT_EQ(0, wait_any_alert(fd, 1, objs, 123, event, &index));
+	EXPECT_EQ(0, index);
+	check_event_state(event, 1, 0);
+	ASSERT_EQ(0, wait_any_alert(fd, 1, objs, 123, event, &index));
+	EXPECT_EQ(1, index);
+	check_event_state(event, 0, 0);
 
 	close(event);
 
