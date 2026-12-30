@@ -12,6 +12,7 @@
 #include <linux/cred.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/highmem.h>
 #include <linux/hrtimer.h>
 #include <linux/kthread.h>
 #include <linux/ktime.h>
@@ -21,6 +22,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/overflow.h>
+#include <linux/pagemap.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
@@ -1430,19 +1432,45 @@ static __u32 read_status(ssize_t ret)
 	}
 }
 
-static bool store_read_result(const struct ntsync_file_read *args, __u32 status, __u32 bytes)
+static bool store_read_bytes(const struct ntsync_file_read *args, __u32 bytes)
 {
 	void __user *iosb = u64_to_user_ptr(args->iosb);
 
-	if (args->flags & NTSYNC_READ_IOSB32) {
-		if (put_user(bytes, (__u32 __user *)iosb + 1))
-			return false;
-	} else if (put_user(bytes, (__u64 __user *)iosb + 1)) {
-		return false;
+	if (args->flags & NTSYNC_READ_IOSB32)
+		return !put_user(bytes, (__u32 __user *)iosb + 1);
+	return !put_user(bytes, (__u64 __user *)iosb + 1);
+}
+
+/* Pin only the status word. An unaligned word can cross a page boundary. */
+static int pin_read_status(__u32 __user *iosb, struct page **pages)
+{
+	int nr = offset_in_page(iosb) > PAGE_SIZE - sizeof(*iosb) ? 2 : 1;
+	int pinned;
+
+	pinned = pin_user_pages_fast((unsigned long)iosb, nr, FOLL_WRITE, pages);
+	if (pinned == nr)
+		return nr;
+	if (pinned > 0)
+		unpin_user_pages(pages, pinned);
+	return 0;
+}
+
+static void store_pinned_status(struct page **pages, size_t offset, __u32 status)
+{
+	size_t first = min(sizeof(status), PAGE_SIZE - offset);
+	void *addr;
+
+	if (IS_ALIGNED(offset, sizeof(status))) {
+		addr = kmap_local_page(pages[0]);
+		WRITE_ONCE(*(__u32 *)(addr + offset), status);
+		flush_dcache_page(pages[0]);
+		kunmap_local(addr);
+		return;
 	}
-	/* Publish the byte count and data before GetOverlappedResult() sees Status. */
-	smp_wmb();
-	return !put_user(status, (__u32 __user *)iosb);
+
+	memcpy_to_page(pages[0], offset, (char *)&status, first);
+	if (first < sizeof(status))
+		memcpy_to_page(pages[1], 0, (char *)&status + first, sizeof(status) - first);
 }
 
 static ssize_t ntsync_do_read(struct ntsync_read_job *job)
@@ -1473,6 +1501,73 @@ static ssize_t ntsync_do_read(struct ntsync_read_job *job)
 		iov_iter_ubuf(&iter, ITER_DEST, buffer, args->length);
 	}
 	return vfs_iter_read(file, &iter, &pos, 0);
+}
+
+/*
+ * A caller polling the status can submit another read before we wake it.
+ * Publish the status and signal under the lock that protects the reset.
+ */
+static struct ntsync_obj *ntsync_finish_read(struct ntsync_read_job *job, bool write_iosb,
+					     __u32 *status, __u32 *bytes)
+{
+	struct ntsync_obj *file = job->file_event, *event = job->event ?: file;
+	__u32 __user *iosb = u64_to_user_ptr(job->args.iosb);
+	bool all, retried = false;
+	struct ntsync_obj *port;
+	struct page *pages[2];
+	int err, pinned = 0;
+
+	if (write_iosb && !store_read_bytes(&job->args, *bytes)) {
+		*status = NT_STATUS_ACCESS_VIOLATION;
+		*bytes = 0;
+		write_iosb = false;
+	}
+
+	for (;;) {
+		all = ntsync_lock_obj(file->dev, file);
+		port = file->u.event.port;
+		if (job->event) {
+			ntsync_unlock_obj(file->dev, file, all);
+			all = ntsync_lock_obj(event->dev, event);
+		}
+		if (!write_iosb)
+			break;
+
+		/* Publish the byte count and data before the status. */
+		smp_wmb();
+		if (pinned) {
+			store_pinned_status(pages, offset_in_page(iosb), *status);
+			break;
+		}
+
+		pagefault_disable();
+		err = put_user(*status, iosb);
+		pagefault_enable();
+		if (likely(!err))
+			break;
+
+		ntsync_unlock_obj(event->dev, event, all);
+		/* The page may be write-protected again after a successful fault-in. */
+		if (!retried) {
+			retried = true;
+			if (!fault_in_safe_writeable((char __user *)iosb, sizeof(*iosb)))
+				continue;
+		} else {
+			pinned = pin_read_status(iosb, pages);
+			if (pinned)
+				continue;
+		}
+		*status = NT_STATUS_ACCESS_VIOLATION;
+		*bytes = 0;
+		write_iosb = false;
+	}
+
+	if (job->event || !event->u.event.skip_event)
+		set_event_locked(event, all);
+	ntsync_unlock_obj(event->dev, event, all);
+	if (pinned)
+		unpin_user_pages_dirty_lock(pages, pinned, true);
+	return port;
 }
 
 static void ntsync_read_work(struct work_struct *work)
@@ -1506,11 +1601,8 @@ static void ntsync_read_work(struct work_struct *work)
 
 	status = read_status(ret);
 	bytes = ret > 0 ? ret : 0;
+	port = ntsync_finish_read(job, live, &status, &bytes);
 	if (live) {
-		if (!store_read_result(args, status, bytes)) {
-			status = NT_STATUS_ACCESS_VIOLATION;
-			bytes = 0;
-		}
 		kthread_unuse_mm(mm);
 		revert_creds(old);
 		mmput_async(mm);
@@ -1518,17 +1610,8 @@ static void ntsync_read_work(struct work_struct *work)
 	put_cred(job->cred);
 	fput(job->file);
 
-	/* Serialize delivery with late port association and notification modes. */
-	all = ntsync_lock_obj(obj->dev, obj);
-	port = obj->u.event.port;
-	if (!job->event && !obj->u.event.skip_event)
-		set_event_locked(obj, all);
-	ntsync_unlock_obj(obj->dev, obj, all);
-
-	if (job->event) {
-		change_event(job->event, true, false);
+	if (job->event)
 		put_obj(job->event);
-	}
 	if (port && job->entry) {
 		job->entry->packet.key = obj->u.event.key;
 		job->entry->packet.value = args->value;
