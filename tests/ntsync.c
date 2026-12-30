@@ -1461,6 +1461,139 @@ TEST(file_read)
 	close(dev);
 }
 
+TEST(file_read_event_reuse)
+{
+	struct ntsync_event_args manual = {.manual = 1};
+	struct ntsync_file_config cfg = {.port = -1};
+	struct ntsync_wait_args wait = {.count = 1, .owner = 42};
+	struct ntsync_file_read args = {0};
+	struct {
+		atomic_uint status;
+		__u32 pad;
+		__u64 bytes;
+	} iosb;
+	char data[65536];
+	int dev, file, event, target, i;
+
+	dev = open("/dev/ntsync", O_CLOEXEC | O_RDONLY);
+	ASSERT_LE(0, dev);
+	file = ioctl(dev, NTSYNC_IOC_CREATE_EVENT, &manual);
+	ASSERT_LE(0, file);
+	event = ioctl(dev, NTSYNC_IOC_CREATE_EVENT, &manual);
+	ASSERT_LE(0, event);
+	ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_CONFIG, &cfg));
+	args.fd = memfd_create("ntsync-reuse", MFD_CLOEXEC);
+	ASSERT_LE(0, args.fd);
+	ASSERT_EQ(2, write(args.fd, "ab", 2));
+	ASSERT_EQ(0, ftruncate(args.fd, sizeof(data) + 1));
+	args.buffer = (uintptr_t)data;
+	args.iosb = (uintptr_t)&iosb;
+	args.length = sizeof(data);
+	wait.objs = (uintptr_t)&target;
+
+	for (i = 0; i < 8192; i++) {
+		args.event = i & 1 ? event : -1;
+		target = i & 1 ? event : file;
+		wait.timeout = get_abs_timeout(2000);
+
+		/* Poll the first read, then immediately reuse its event. */
+		args.offset = 0;
+		atomic_store(&iosb.status, 0x103);
+		ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_READ, &args));
+		while (atomic_load(&iosb.status) == 0x103)
+			ASSERT_LT(get_abs_timeout(0), wait.timeout);
+		ASSERT_EQ(0, atomic_load(&iosb.status));
+
+		args.offset = 1;
+		atomic_store(&iosb.status, 0x103);
+		ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_READ, &args));
+		ASSERT_EQ(0, ioctl(dev, NTSYNC_IOC_WAIT_ANY, &wait));
+		ASSERT_EQ(0, atomic_load(&iosb.status));
+		ASSERT_EQ(sizeof(data), iosb.bytes);
+		ASSERT_EQ('b', data[0]);
+	}
+
+	close(args.fd);
+	close(event);
+	close(file);
+	close(dev);
+}
+
+TEST(file_read_iosb_fault)
+{
+	struct ntsync_iocp_args create = {.version = NTSYNC_IOCP_VERSION};
+	struct ntsync_event_args manual = {.manual = 1};
+	struct ntsync_file_read args = {.event = -1, .length = 1, .value = 1};
+	struct ntsync_file_config cfg = {0};
+	struct ntsync_iocp_packet packet;
+	size_t page = sysconf(_SC_PAGESIZE);
+	int dev, file, i;
+	__u32 *iosb;
+	char *map, data;
+
+	dev = open("/dev/ntsync", O_CLOEXEC | O_RDONLY);
+	ASSERT_LE(0, dev);
+	file = ioctl(dev, NTSYNC_IOC_CREATE_EVENT, &manual);
+	ASSERT_LE(0, file);
+	cfg.port = ioctl(dev, NTSYNC_IOC_CREATE_IOCP, &create);
+	ASSERT_LE(0, cfg.port);
+	ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_CONFIG, &cfg));
+	args.fd = memfd_create("ntsync-iosb", MFD_CLOEXEC);
+	ASSERT_LE(0, args.fd);
+	args.buffer = (uintptr_t)&data;
+	map = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	ASSERT_NE(MAP_FAILED, map);
+
+	/* Leave only the status word on a missing page. Expect end of file. */
+	for (i = 0; i < 2; i++) {
+		args.flags = i ? NTSYNC_READ_IOSB32 : 0;
+		iosb = (__u32 *)(map + page) - (i ? 1 : 2);
+		args.iosb = (uintptr_t)iosb;
+		memset(map + page, 0xcc, 8);
+		ASSERT_EQ(0, madvise(map, page, MADV_DONTNEED));
+		ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_READ, &args));
+		ASSERT_EQ(0, read_packet(cfg.port, &packet));
+		EXPECT_EQ(0xc0000011U, (__u32)packet.status);
+		EXPECT_EQ(0xc0000011U, iosb[0]);
+		EXPECT_EQ(0, iosb[i ? 1 : 2]);
+		check_event_state(file, 1, 1);
+	}
+
+	/* Split the status word across pages, leaving the first page absent. */
+	for (i = 1; i < sizeof(__u32); i++) {
+		char *split = map + page - i;
+		__u32 status, bytes;
+
+		args.iosb = (uintptr_t)split;
+		memset(map + page, 0xcc, 8);
+		ASSERT_EQ(0, madvise(map, page, MADV_DONTNEED));
+		ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_READ, &args));
+		ASSERT_EQ(0, read_packet(cfg.port, &packet));
+		memcpy(&status, split, sizeof(status));
+		memcpy(&bytes, split + sizeof(status), sizeof(bytes));
+		EXPECT_EQ(0xc0000011U, (__u32)packet.status);
+		EXPECT_EQ(0xc0000011U, status);
+		EXPECT_EQ(0, bytes);
+		EXPECT_EQ(0xcc, (__u8)split[8]);
+		check_event_state(file, 1, 1);
+	}
+
+	args.iosb = (uintptr_t)iosb;
+	/* A permanent fault must still deliver both notifications. */
+	ASSERT_EQ(0, mprotect(map, page, PROT_READ));
+	ASSERT_EQ(0, ioctl(file, NTSYNC_IOC_FILE_READ, &args));
+	ASSERT_EQ(0, read_packet(cfg.port, &packet));
+	EXPECT_EQ(0xc0000005U, (__u32)packet.status);
+	EXPECT_EQ(0, packet.information);
+	check_event_state(file, 1, 1);
+
+	munmap(map, 2 * page);
+	close(args.fd);
+	close(cfg.port);
+	close(file);
+	close(dev);
+}
+
 TEST(file_read_direct)
 {
 	struct ntsync_iocp_args create = {.version = NTSYNC_IOCP_VERSION};

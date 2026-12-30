@@ -152,6 +152,11 @@ All handles referring to one open file must use the same file event.
   and posts the packet, if requested, to the existing FIFO. Short reads
   succeed. A zero-byte result reports ``STATUS_END_OF_FILE``.
 
+  A caller that observes the completed status may reuse the event for
+  its next read. The earlier read cannot signal the event after the
+  next submission resets it. This applies to both the file event and
+  an explicit event.
+
 ``NTSYNC_IOC_FILE_CANCEL``
   Request cancellation of reads issued from the calling address space.
   A nonzero ``iosb`` restricts the match to that request address.
