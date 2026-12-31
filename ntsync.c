@@ -2355,4 +2355,5 @@ module_misc_device(ntsync_misc);
 
 MODULE_AUTHOR("Elizabeth Figura <zfigura@codeweavers.com>");
 MODULE_DESCRIPTION("Kernel driver for NT synchronization primitives");
+MODULE_VERSION("1.0.0");
 MODULE_LICENSE("GPL");

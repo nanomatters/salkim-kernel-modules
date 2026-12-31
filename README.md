@@ -49,36 +49,76 @@ descriptors keep their previous paths.
 To verify that the driver accepts reads, look for `inproc_read_file`
 with `WINEDEBUG=+sync`. Disable tracing when measuring timing.
 
-## Arch Linux and CachyOS package
+## DKMS packages
 
-Install the headers for every kernel that should build the module. For the
-standard CachyOS kernel:
+Install the matching headers or development package for each kernel you
+use. From the repository root, run the installer as your regular user.
+
+```sh
+./install.sh
+```
+
+The script uses Shelly on Devario, makepkg on Arch Linux and CachyOS,
+and rpmbuild with DNF on Fedora and its derivatives. It builds
+`ntsync-iocp-dkms` from this checkout and saves the package in `packages/`.
+Use `./install.sh --build-only` to skip installation and dependency changes.
+The `PKGBUILD` and `ntsync-iocp-dkms.spec` in the repository root share
+`dkms.conf.in` and take their version from `MODULE_VERSION` in `ntsync.c`.
+
+### Devario
+
+Use Shelly with `linux-devario-headers` for the regular kernel or
+`linux-devario-gaming-headers` for the gaming kernel.
+
+Shelly's sandbox can stay enabled. The installer copies the `PKGBUILD`
+and its inputs into a temporary directory before Shelly reads the module
+version. To build directly with Shelly, run `shelly build` from the
+repository root.
+
+### Fedora and derivatives
+
+Fedora requires DKMS 3.5 or later. The installer asks DNF for missing
+build dependencies. To build the RPM manually, run
+
+```sh
+sudo dnf install make rpm-build dkms-rpm-macros
+make rpm
+```
+
+This writes the binary RPM to `packages/rpmbuild/RPMS/noarch/` and
+the source RPM to `packages/rpmbuild/SRPMS/`.
+
+For Git builds in COPR, select `make srpm` as the SRPM build method and
+leave the subdirectory blank. The COPR Makefile uses the same sources
+and spec file as `make rpm`.
+
+### Arch Linux and CachyOS
+
+Install `base-devel` and the headers for your kernel. For example, on
+the standard CachyOS kernel, run
 
 ```sh
 sudo pacman -S --needed base-devel linux-cachyos-headers
 ```
 
-Other kernel variants need their corresponding headers package. Build the
-local `ntsync-iocp-dkms` package from the repository root with:
+For the standard Arch Linux kernel, use `linux-headers`. To build and
+install the package manually, run this from the repository root.
 
 ```sh
-cd package/arch
-makepkg -s
+makepkg -si
 ```
 
-Install the resulting package with:
+On Arch Linux and CachyOS, the module is installed under `updates/dkms`,
+which takes precedence over the in-tree `ntsync` module.
 
-```sh
-sudo pacman -U ./ntsync-iocp-dkms-*.pkg.tar.zst
-```
+### Check the installed module
 
-DKMS builds the module for each installed kernel that has matching headers.
-On Arch Linux and CachyOS, the module is installed under `updates/dkms`, which
-takes precedence over the in-tree `ntsync` module. Confirm the selected module
-for the running kernel with:
+DKMS builds the module for installed kernels with matching headers. Check
+the module selected for the running kernel and its version.
 
 ```sh
 modinfo -n ntsync
+modinfo -F version ntsync
 ```
 
 Installation does not replace a module that is already loaded. Reboot, or stop

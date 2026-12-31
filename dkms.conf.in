@@ -1,0 +1,7 @@
+PACKAGE_NAME="ntsync-iocp"
+PACKAGE_VERSION="@VERSION@"
+BUILT_MODULE_NAME[0]="ntsync"
+BUILT_MODULE_LOCATION[0]="."
+DEST_MODULE_LOCATION[0]="/updates/dkms"
+MAKE[0]="'make' KDIR=/lib/modules/${kernelver}/build module"
+AUTOINSTALL="yes"

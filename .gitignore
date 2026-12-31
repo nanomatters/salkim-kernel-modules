@@ -9,7 +9,9 @@ modules.order
 .modules.order.cmd
 tests/ntsync
 /.tmp_versions/
-package/arch/pkg/
-package/arch/src/
-package/arch/*.pkg.tar.*
+/packages/
+/pkg/
+/src/
+/*.pkg.tar.*
+/ntsync-iocp-dkms-*.log
 **/__pycache__/
